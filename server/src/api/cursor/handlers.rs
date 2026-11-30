@@ -235,6 +235,26 @@ async fn run_sse_handler(
     }
 }
 
+async fn is_local_model(registry: &TransportRegistry, model_id: &str) -> Result<bool> {
+    if model_id.starts_with(crate::plugin::ADAPTER_ID_PREFIX) {
+        return Ok(true);
+    }
+    if registry
+        .store()
+        .model_for_requested_id(model_id)
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    if let Some(plugins) = registry.plugins() {
+        if plugins.model_id_for_display_name(model_id).await.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn bidi_handler(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
@@ -272,9 +292,7 @@ async fn bidi_handler(
     let trace = registry.trace(decoded.request_id());
     let local = if let Some(model_id) = decoded.model_id() {
         // 插件模型 ID 只在本地有意义,永远不转发到 Cursor 官方上游。
-        if model_id.starts_with(crate::plugin::ADAPTER_ID_PREFIX)
-            || registry.store().model(model_id).await?.is_some()
-        {
+        if is_local_model(&registry, model_id).await? {
             tracing::info!(
                 request_id = decoded.request_id(),
                 model_id,

@@ -188,8 +188,22 @@ message RunInferencePromptModelMetadata {
   bool is_grok46_product_prompt = 34;
   bool is_fable51 = 43;
   string self_identity_name = 44;
+  repeated RunInferenceAgentModeConfig agent_mode_configs = 46;
   RunInferenceSubagentModelConfig subagent_model_config = 49;
   bool is_opus55 = 50;
+}
+
+// Field numbers follow the Cursor agent host schema. mode_id is one of
+// agent, chat, plan, debug, triage, multitask. An empty list fails every
+// turn that is not Agent mode.
+message RunInferenceAgentModeConfig {
+  string mode_id = 1;
+  bool enable_ask_question_tool = 2;
+  RunInferenceSwitchModeToolConfig switch_mode_tool_config = 3;
+}
+
+message RunInferenceSwitchModeToolConfig {
+  repeated string target_modes = 1;
 }
 
 // Field numbers follow the Cursor agent host schema. force_policy is one of

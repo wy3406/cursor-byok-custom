@@ -6,11 +6,11 @@ use serde_json::Value;
 use crate::{Error, Result};
 
 const NO_PROXY_KEY: &str = "http.noProxy";
-const KEYS: [&str; 5] = [
+const DISABLE_HTTP2_KEY: &str = "cursor.general.disableHttp2";
+const KEYS: [&str; 4] = [
     "http.proxy",
     "http.proxyKerberosServicePrincipal",
     "http.proxySupport",
-    "cursor.general.disableHttp2",
     "http.experimental.systemCertificatesV2",
 ];
 
@@ -62,11 +62,11 @@ fn write(settings: &BTreeMap<String, Value>) -> Result<()> {
 pub fn write_proxy_settings(proxy_url: &str) -> Result<()> {
     let mut settings = read()?;
     settings.remove(NO_PROXY_KEY);
+    settings.remove(DISABLE_HTTP2_KEY);
     settings.insert(KEYS[0].into(), Value::String(proxy_url.into()));
     settings.insert(KEYS[1].into(), Value::String(proxy_url.into()));
     settings.insert(KEYS[2].into(), Value::String("on".into()));
     settings.insert(KEYS[3].into(), Value::Bool(true));
-    settings.insert(KEYS[4].into(), Value::Bool(true));
     write(&settings)
 }
 
@@ -76,6 +76,7 @@ pub fn clear_proxy_settings() -> Result<()> {
     for key in KEYS {
         settings.remove(key);
     }
+    settings.remove(DISABLE_HTTP2_KEY);
     if settings.len() != before {
         write(&settings)?;
     }
@@ -89,15 +90,14 @@ pub fn settings_match(proxy_url: &str) -> Result<bool> {
             && settings.get(KEYS[1]) == Some(&Value::String(proxy_url.into()))
             && settings.get(KEYS[2]) == Some(&Value::String("on".into()))
             && settings.get(KEYS[3]) == Some(&Value::Bool(true))
-            && settings.get(KEYS[4]) == Some(&Value::Bool(true)),
+            && settings.get(DISABLE_HTTP2_KEY) != Some(&Value::Bool(true)),
     )
 }
 
 pub fn clear_stale_managed_settings() -> Result<()> {
     let settings = read()?;
     let managed_signature = settings.get(KEYS[2]) == Some(&Value::String("on".into()))
-        && settings.get(KEYS[3]) == Some(&Value::Bool(true))
-        && settings.get(KEYS[4]) == Some(&Value::Bool(true));
+        && settings.get(KEYS[3]) == Some(&Value::Bool(true));
     let loopback = settings
         .get(KEYS[0])
         .and_then(Value::as_str)

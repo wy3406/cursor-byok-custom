@@ -212,10 +212,6 @@ impl Provider for OpenAiResponsesProvider {
                                     thinking_open = true;
                                     yield ModelEvent::ThinkingStart;
                                     yield ModelEvent::ThinkingDelta(thought);
-                                    reasoning_items.push(json!({
-                                        "type": "reasoning",
-                                        "summary": reasoning_visible_text(item)
-                                    }));
                                 }
                                 if let Some(final_text) = response_item_text(item) {
                                     for event in accept_output_text(&mut reply_split, &mut text_open, &mut text, &mut thinking_open, &final_text) {
@@ -264,9 +260,9 @@ impl Provider for OpenAiResponsesProvider {
                         note_tool_argument_shape(kind, Some(index as u64), &value);
                         let owned = json_text(value.get("arguments"));
                         let arguments = owned.as_deref().map_or(
-                            ResponseToolArguments::None,
-                            ResponseToolArguments::Snapshot,
-                        );
+                                    ResponseToolArguments::None,
+                                    ResponseToolArguments::Snapshot,
+                                );
                         for event in update_response_tool(index, &Value::Null, arguments, &mut tools)? { yield event; }
                     }
                     "response.completed" | "response.incomplete" => {
@@ -751,6 +747,55 @@ fn arguments_have_fields(text: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn recover_argument_object(text: &str) -> Option<String> {
+    if arguments_have_fields(text) {
+        return None;
+    }
+    last_argument_object(text, 0)
+}
+
+fn last_argument_object(text: &str, depth: usize) -> Option<String> {
+    if depth > 2 {
+        return None;
+    }
+    let mut chosen: Option<Map<String, Value>> = None;
+    let stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    for value in stream {
+        let Ok(value) = value else {
+            break;
+        };
+        let Some(object) = argument_object_value(value, depth) else {
+            continue;
+        };
+        match &chosen {
+            None => chosen = Some(object),
+            Some(existing) if argument_objects_continue(existing, &object) => {
+                chosen = Some(object);
+            }
+            Some(_) => break,
+        }
+    }
+    chosen.and_then(|object| serde_json::to_string(&Value::Object(object)).ok())
+}
+
+fn argument_object_value(value: Value, depth: usize) -> Option<Map<String, Value>> {
+    match value {
+        Value::Object(object) if !object.is_empty() => Some(object),
+        Value::String(inner) => {
+            let text = last_argument_object(&inner, depth + 1)?;
+            serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .filter(|object| !object.is_empty())
+        }
+        _ => None,
+    }
+}
+
+fn argument_objects_continue(existing: &Map<String, Value>, incoming: &Map<String, Value>) -> bool {
+    existing.keys().all(|key| incoming.contains_key(key))
+}
+
 fn arguments_are_settled(text: &str) -> bool {
     text.is_empty() || text == "{}" || arguments_have_fields(text)
 }
@@ -760,6 +805,8 @@ fn tool_call_is_settled(tool: &ResponseToolState) -> bool {
 }
 
 fn apply_argument_snapshot(tool: &mut ResponseToolState, snapshot: &str) -> Result<()> {
+    let recovered = recover_argument_object(snapshot);
+    let snapshot = recovered.as_deref().unwrap_or(snapshot);
     if !arguments_have_fields(snapshot) {
         return Ok(());
     }
@@ -853,6 +900,12 @@ fn finish_response_tools(
     for (index, tool) in tools.iter_mut() {
         if tool.ended {
             continue;
+        }
+        if !arguments_have_fields(&tool.arguments) {
+            if let Some(object) = recover_argument_object(&tool.arguments) {
+                tool.arguments = object;
+                tool.emitted_arguments = 0;
+            }
         }
         if let Some(delta) = take_unsent_arguments(tool) {
             events.push(ModelEvent::ToolCallArgumentsDelta {
@@ -986,6 +1039,7 @@ fn responses_input(messages: &[ProjectedMessage]) -> Result<Vec<Value>> {
                     input.extend(
                         items
                             .iter()
+                            .filter(|item| reasoning_item_can_be_replayed(item))
                             .map(response_reasoning_input)
                             .collect::<Result<Vec<_>>>()?,
                     );
@@ -1014,12 +1068,24 @@ fn response_reasoning_input(item: &Value) -> Result<Value> {
         })?;
     let mut projected = Map::new();
     projected.insert("type".into(), json!("reasoning"));
-    for field in ["id", "summary", "content", "encrypted_content"] {
+    for field in ["id", "summary", "content", "encrypted_content", "signature"] {
         if let Some(value) = source.get(field) {
             projected.insert(field.into(), value.clone());
         }
     }
     Ok(Value::Object(projected))
+}
+
+fn reasoning_item_can_be_replayed(item: &Value) -> bool {
+    let Some(object) = item.as_object() else {
+        return false;
+    };
+    ["encrypted_content", "signature"].iter().any(|field| {
+        object
+            .get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    })
 }
 
 fn push_responses_parts(input: &mut Vec<Value>, role: &Role, parts: &[ContentPart]) -> Result<()> {
@@ -1406,6 +1472,100 @@ mod tests {
     }
 
     #[test]
+    fn concatenated_argument_objects_keep_the_last_object() {
+        let item = json!({"call_id": "call-1", "name": "Task", "arguments": ""});
+        let mut tools = std::collections::BTreeMap::new();
+        update_response_tool(0, &item, ResponseToolArguments::None, &mut tools).unwrap();
+        let first = r#"{"description":"a","prompt":"one"}"#;
+        let second = r#"{"description":"b","prompt":"two"}"#;
+        update_response_tool(
+            0,
+            &Value::Null,
+            ResponseToolArguments::Delta(first),
+            &mut tools,
+        )
+        .unwrap();
+        update_response_tool(
+            0,
+            &Value::Null,
+            ResponseToolArguments::Delta(second),
+            &mut tools,
+        )
+        .unwrap();
+        let events = finish_response_tools(&mut tools, &Value::Null).unwrap();
+        assert_eq!(
+            argument_delta(&events),
+            Some(r#"{"description":"b","prompt":"two"}"#)
+        );
+    }
+
+    #[test]
+    fn string_wrapped_argument_object_is_unwrapped() {
+        let item = json!({"call_id": "call-1", "name": "Glob", "arguments": ""});
+        let mut tools = std::collections::BTreeMap::new();
+        update_response_tool(0, &item, ResponseToolArguments::None, &mut tools).unwrap();
+        let wrapped = serde_json::to_string(&serde_json::json!(r#"{"glob":"*.md"}"#)).unwrap();
+        update_response_tool(
+            0,
+            &Value::Null,
+            ResponseToolArguments::Snapshot(&wrapped),
+            &mut tools,
+        )
+        .unwrap();
+        let events = finish_response_tools(&mut tools, &Value::Null).unwrap();
+        assert_eq!(argument_delta(&events), Some(r#"{"glob":"*.md"}"#));
+    }
+
+    #[test]
+    fn a_later_object_for_another_tool_stays_out_of_the_call() {
+        let item = json!({"call_id": "call-1", "name": "Shell", "arguments": ""});
+        let mut tools = std::collections::BTreeMap::new();
+        update_response_tool(0, &item, ResponseToolArguments::None, &mut tools).unwrap();
+        update_response_tool(
+            0,
+            &Value::Null,
+            ResponseToolArguments::Delta(r#"{"command":"pwd","description":"show dir"}"#),
+            &mut tools,
+        )
+        .unwrap();
+        update_response_tool(
+            0,
+            &Value::Null,
+            ResponseToolArguments::Delta(r#"{"glob_pattern":"*.md","target_directory":"."}"#),
+            &mut tools,
+        )
+        .unwrap();
+        let events = finish_response_tools(&mut tools, &Value::Null).unwrap();
+        assert_eq!(
+            argument_delta(&events),
+            Some(r#"{"command":"pwd","description":"show dir"}"#)
+        );
+
+        let item = json!({"call_id": "call-2", "name": "Read", "arguments": ""});
+        let mut tools = std::collections::BTreeMap::new();
+        update_response_tool(0, &item, ResponseToolArguments::None, &mut tools).unwrap();
+        update_response_tool(
+            0,
+            &Value::Null,
+            ResponseToolArguments::Delta(r#"{"limit":300,"offset":1,"path":"a.py"}"#),
+            &mut tools,
+        )
+        .unwrap();
+        update_response_tool(
+            0,
+            &Value::Null,
+            ResponseToolArguments::Delta(r#"{"path":"a.py","pattern":"name"}"#),
+            &mut tools,
+        )
+        .unwrap();
+        let events = finish_response_tools(&mut tools, &Value::Null).unwrap();
+        assert_eq!(
+            argument_delta(&events),
+            Some(r#"{"limit":300,"offset":1,"path":"a.py"}"#)
+        );
+    }
+
+    #[test]
     fn different_argument_objects_still_conflict() {
         let item = json!({
             "call_id": "call_1",
@@ -1589,5 +1749,32 @@ mod tests {
                 "encrypted_content": "opaque"
             })]
         );
+    }
+
+    #[test]
+    fn unsigned_reasoning_is_not_sent_back() {
+        let messages = [ProjectedMessage {
+            message_id: "assistant-1".into(),
+            role: Role::Assistant,
+            content: ProjectedContent::Assistant {
+                text: "done".into(),
+                thinking: String::new(),
+                replay_state: Some(ProviderReplayState {
+                    provider_kind: "openai_responses".into(),
+                    value: json!({
+                        "items": [
+                            {"type": "reasoning", "summary": "why"},
+                            {"type": "reasoning", "signature": "opaque-signature", "summary": []}
+                        ]
+                    }),
+                }),
+                calls: Vec::new(),
+            },
+        }];
+        let input = responses_input(&messages).unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["signature"], "opaque-signature");
+        assert!(input[0].get("encrypted_content").is_none());
+        assert_eq!(input[1]["type"], "message");
     }
 }

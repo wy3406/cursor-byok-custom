@@ -57,16 +57,29 @@ impl Provider for ProviderRouter {
         let stream_idle_timeout = self.stream_idle_timeout;
         Box::pin(try_stream! {
             let selected = invocation.request.model.model_id.clone();
+            let card = if selected.starts_with(ADAPTER_ID_PREFIX) {
+                None
+            } else {
+                store.model_for_requested_id(&selected).await?
+            };
+            let plugin_id = if selected.starts_with(ADAPTER_ID_PREFIX) {
+                Some(selected.clone())
+            } else if card.is_some() {
+                None
+            } else {
+                plugins.model_id_for_display_name(&selected).await
+            };
             // 两条分支只负责装配 Recorder 与 Provider 流;
             // 事件消费(空闲超时看门狗、记录、错误规范化)对两者完全一致。
             let (recorder, _cancel_on_drop, mut stream): (CallRecorder, CancelOnDrop, ProviderStream) =
-                if selected.starts_with(ADAPTER_ID_PREFIX) {
+                if let Some(plugin_id) = plugin_id {
                     // 插件模型与内置模型走完全相同的流程:资源选择与将来的
                     // 负载均衡都在插件 Provider 内部。
-                    let plan = plugins.plan_model(&selected).await?;
-                    let recorder = start_recorder(&store, &invocation, &selected, &plan.model.display_name, ProviderType::Plugin, &plan.request_url, &plan.model.model_id).await?;
+                    let plan = plugins.plan_model(&plugin_id).await?;
+                    let recorder = start_recorder(&store, &invocation, &plugin_id, &plan.model.display_name, ProviderType::Plugin, &plan.request_url, &plan.model.model_id).await?;
                     let guard = recorder.cancel_on_drop();
                     let mut routed = invocation.clone();
+                    routed.request.model.model_id = plugin_id.clone();
                     routed.request.model.display_name = Some(plan.model.display_name.clone());
                     if let Some(tokens) = plan.model.max_output_tokens {
                         routed.request.model.max_output_tokens.get_or_insert(tokens);
@@ -78,7 +91,7 @@ impl Provider for ProviderRouter {
                     (recorder, guard, provider.stream(routed, cancellation.clone()))
                 } else {
                     let mut routed = invocation.clone();
-                    let model = store.model(&selected).await?.ok_or_else(|| Error::Provider(format!("unknown model: {selected}")))?;
+                    let model = card.ok_or_else(|| Error::Provider(format!("unknown model: {selected}")))?;
                     let provider_type = model.provider_type();
                     let request_url = model.request_url()?;
                     model.configure(&mut routed.request.model);

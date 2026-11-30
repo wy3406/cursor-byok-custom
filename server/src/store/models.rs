@@ -41,6 +41,23 @@ impl Store {
             .transpose()
     }
 
+    /// 请求里的模型标识先按编号找卡，找不到时再按唯一的显示名找。
+    /// 显示名重复时取排序后的第一张，与子任务名单的取舍一致。
+    pub async fn model_for_requested_id(&self, requested: &str) -> Result<Option<ModelConfig>> {
+        if let Some(model) = self.model(requested).await? {
+            return Ok(Some(model));
+        }
+        let requested = requested.trim();
+        if requested.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .models()
+            .await?
+            .into_iter()
+            .find(|model| model.display_name.trim() == requested))
+    }
+
     pub async fn create_model(&self, input: &ModelConfigInput) -> Result<ModelConfig> {
         let mut models = self.create_models(std::slice::from_ref(input)).await?;
         Ok(models.remove(0))
@@ -397,5 +414,34 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.model_hash, created.model_hash);
         assert_eq!(cleared.group_name, None);
+    }
+
+    #[tokio::test]
+    async fn display_name_resolves_to_the_saved_card() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let created = store.create_model(&model_input(None)).await.unwrap();
+        let by_name = store
+            .model_for_requested_id("Test Model")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_name.model_hash, created.model_hash);
+        let by_hash = store
+            .model_for_requested_id(&created.model_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_hash.model_hash, created.model_hash);
+        assert!(store
+            .model_for_requested_id("missing")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

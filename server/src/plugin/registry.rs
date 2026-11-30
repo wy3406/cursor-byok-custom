@@ -204,6 +204,19 @@ impl PluginRegistry {
         models
     }
 
+    /// 子任务按显示名启动时，对回 `plugin:` 编号。同名时取目录里的第一张。
+    pub async fn model_id_for_display_name(&self, display_name: &str) -> Option<String> {
+        let display_name = display_name.trim();
+        if display_name.is_empty() {
+            return None;
+        }
+        self.configured_models()
+            .await
+            .into_iter()
+            .find(|model| model.display_name.trim() == display_name)
+            .map(|model| model.id)
+    }
+
     pub async fn model_descriptor(&self, model_id: &str) -> Result<PluginModelDescriptor> {
         let (plugin_id, provider_id, upstream_id) = parse_model_id(model_id)
             .ok_or_else(|| Error::Provider(format!("invalid plugin model ID: {model_id}")))?;

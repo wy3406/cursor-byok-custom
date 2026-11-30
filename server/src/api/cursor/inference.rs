@@ -31,11 +31,11 @@ use crate::{
                 InferenceModelParameterValue, InferenceStreamRequest, InferenceStreamResponse,
                 InferenceTextStreamPart, InferenceThinkingStreamPart, InferenceToolCall,
                 InferenceToolCallStreamPart, InferenceToolResultContent,
-                RunInferenceCompressedRequest, RunInferenceHeartbeat, RunInferenceInvocationEnd,
-                RunInferenceInvocationError, RunInferenceInvocationResponse,
-                RunInferenceInvokeModel, RunInferencePromptModelMetadata,
-                RunInferenceRoutingMessage, RunInferenceRunReady, RunInferenceRunRequest,
-                RunInferenceServerMessage, RunInferenceSubagentModelConfig,
+                RunInferenceAgentModeConfig, RunInferenceCompressedRequest, RunInferenceHeartbeat,
+                RunInferenceInvocationEnd, RunInferenceInvocationError,
+                RunInferenceInvocationResponse, RunInferenceInvokeModel,
+                RunInferencePromptModelMetadata, RunInferenceRoutingMessage, RunInferenceRunReady,
+                RunInferenceRunRequest, RunInferenceServerMessage, RunInferenceSubagentModelConfig,
                 RunInferenceSubagentModelPolicy,
             },
         },
@@ -852,18 +852,45 @@ pub fn local_prompt_metadata(
         .to_owned();
     }
 
+    metadata.agent_mode_configs = agent_mode_configs();
     metadata
 }
 
-struct SubagentModelRecord {
-    slug: String,
-    aliases: Vec<String>,
+fn agent_mode_configs() -> Vec<RunInferenceAgentModeConfig> {
+    ["agent", "chat", "plan", "debug", "triage", "multitask"]
+        .into_iter()
+        .map(|mode_id| RunInferenceAgentModeConfig {
+            mode_id: mode_id.to_owned(),
+            enable_ask_question_tool: mode_id == "agent",
+            switch_mode_tool_config: None,
+        })
+        .collect()
 }
 
-fn subagent_record(slug: &str, display_name: &str, provider_model_id: &str) -> SubagentModelRecord {
+struct SubagentModelRecord {
+    route_id: String,
+    display_name: String,
+    provider_model_id: String,
+}
+
+fn subagent_record(
+    route_id: &str,
+    display_name: &str,
+    provider_model_id: &str,
+) -> SubagentModelRecord {
     SubagentModelRecord {
-        slug: slug.to_owned(),
-        aliases: vec![display_name.to_owned(), provider_model_id.to_owned()],
+        route_id: route_id.to_owned(),
+        display_name: display_name.to_owned(),
+        provider_model_id: provider_model_id.to_owned(),
+    }
+}
+
+fn advertised_slug(record: &SubagentModelRecord) -> String {
+    let name = record.display_name.trim();
+    if name.is_empty() {
+        record.route_id.trim().to_owned()
+    } else {
+        name.to_owned()
     }
 }
 
@@ -897,13 +924,19 @@ fn subagent_model_config(
     let mut entries = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for model in models {
-        let slug = model.slug.trim();
-        if slug.is_empty() || !seen.insert(slug.to_owned()) {
+        let mut slug = advertised_slug(&model);
+        let route_id = model.route_id.trim();
+        if slug.is_empty() {
             continue;
         }
+        if !seen.insert(slug.clone()) {
+            if route_id.is_empty() || !seen.insert(route_id.to_owned()) {
+                continue;
+            }
+            slug = route_id.to_owned();
+        }
         let mut aliases = Vec::new();
-        for alias in model.aliases {
-            let alias = alias.trim();
+        for alias in [route_id, model.provider_model_id.trim()] {
             if alias.is_empty() || alias == slug || aliases.iter().any(|existing| existing == alias)
             {
                 continue;
@@ -911,7 +944,7 @@ fn subagent_model_config(
             aliases.push(alias.to_owned());
         }
         entries.push(RunInferenceSubagentModelPolicy {
-            slug: slug.to_owned(),
+            slug,
             advertised: true,
             valid: true,
             blocked: false,
@@ -920,7 +953,17 @@ fn subagent_model_config(
             legacy_aliases: aliases,
         });
     }
-    if !parent_model_id.is_empty() && seen.insert(parent_model_id.to_owned()) {
+    let parent_already_listed = entries.iter().any(|entry| {
+        entry.slug == parent_model_id
+            || entry
+                .legacy_aliases
+                .iter()
+                .any(|alias| alias == parent_model_id)
+    });
+    if !parent_model_id.is_empty()
+        && !parent_already_listed
+        && seen.insert(parent_model_id.to_owned())
+    {
         entries.push(RunInferenceSubagentModelPolicy {
             slug: parent_model_id.to_owned(),
             advertised: true,
@@ -983,7 +1026,7 @@ async fn open_run(
     let mut metadata = if model_id.is_empty() {
         local_prompt_metadata(None, "", "")
     } else {
-        match registry.store().model(&model_id).await? {
+        match registry.store().model_for_requested_id(&model_id).await? {
             Some(stored) => local_prompt_metadata(
                 Some(stored.model_type),
                 &stored.display_name,
@@ -1593,13 +1636,17 @@ mod tests {
         let haiku = config
             .models
             .iter()
-            .find(|model| model.slug == "haiku-hash")
+            .find(|model| model.slug == "claude-haiku-5-5")
             .expect("haiku");
         assert!(haiku.advertised);
         assert!(haiku.valid);
         assert!(!haiku.blocked);
         assert!(!haiku.requires_max_mode);
-        assert_eq!(haiku.legacy_aliases, vec!["claude-haiku-5-5".to_owned()]);
+        assert_eq!(haiku.legacy_aliases, vec!["haiku-hash".to_owned()]);
+        assert!(config
+            .models
+            .iter()
+            .all(|model| model.slug != "parent-hash" && model.slug != "haiku-hash"));
         let metadata = super::RunInferencePromptModelMetadata {
             subagent_model_config: Some(config),
             ..Default::default()
@@ -1611,11 +1658,80 @@ mod tests {
         );
         let decoded = super::RunInferencePromptModelMetadata::decode(encoded.as_slice()).unwrap();
         let catalog = decoded.subagent_model_config.expect("catalog");
-        assert_eq!(catalog.models[1].slug, "haiku-hash");
+        assert_eq!(catalog.models[1].slug, "claude-haiku-5-5");
         assert_eq!(
             catalog.models[1].legacy_aliases,
-            vec!["claude-haiku-5-5".to_owned()]
+            vec!["haiku-hash".to_owned()]
         );
+    }
+
+    #[test]
+    fn subagent_model_config_keeps_a_parent_that_is_not_a_saved_card() {
+        let config = super::subagent_model_config(
+            "grok-4.7-high",
+            false,
+            vec![super::subagent_record(
+                "haiku-hash",
+                "claude-haiku-5-5",
+                "claude-haiku-5-5",
+            )],
+        )
+        .expect("catalog");
+        assert_eq!(
+            config
+                .models
+                .iter()
+                .map(|model| model.slug.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-haiku-5-5", "grok-4.7-high"]
+        );
+    }
+
+    #[test]
+    fn subagent_model_config_uses_the_route_id_when_the_display_name_is_taken() {
+        let config = super::subagent_model_config(
+            "",
+            false,
+            vec![
+                super::subagent_record("hash-a", "same-name", "provider-a"),
+                super::subagent_record("hash-b", "same-name", "provider-b"),
+            ],
+        )
+        .expect("catalog");
+        assert_eq!(config.models[0].slug, "same-name");
+        assert_eq!(
+            config.models[0].legacy_aliases,
+            vec!["hash-a".to_owned(), "provider-a".to_owned()]
+        );
+        assert_eq!(config.models[1].slug, "hash-b");
+    }
+
+    #[test]
+    fn prompt_metadata_lists_every_local_loop_mode() {
+        let metadata = super::local_prompt_metadata(
+            Some(crate::model::ModelType::OpenAi),
+            "gemini-4-carbon",
+            "gemini-4-carbon",
+        );
+        assert_eq!(
+            metadata
+                .agent_mode_configs
+                .iter()
+                .map(|mode| mode.mode_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agent", "chat", "plan", "debug", "triage", "multitask"]
+        );
+        assert!(metadata.agent_mode_configs[0].enable_ask_question_tool);
+        assert!(metadata.agent_mode_configs[1..]
+            .iter()
+            .all(|mode| !mode.enable_ask_question_tool && mode.switch_mode_tool_config.is_none()));
+        let encoded = encode(&metadata);
+        assert!(
+            encoded.windows(2).any(|bytes| bytes == [0xf2, 0x02]),
+            "agent_mode_configs is field 46"
+        );
+        let decoded = super::RunInferencePromptModelMetadata::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.agent_mode_configs.len(), 6);
     }
 
     #[test]
