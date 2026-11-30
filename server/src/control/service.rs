@@ -439,59 +439,74 @@ impl ControlService {
         let mut first_valid_response_at = None;
         let mut output_tokens = None;
         let mut output = String::new();
-        let stream = self.provider.stream(invocation, cancellation.clone());
-        let completed = tokio::time::timeout(TEST_TIMEOUT, async {
-            futures_util::pin_mut!(stream);
-            let mut finished = false;
-            while let Some(event) = stream.next().await {
-                let event = event?;
-                if first_valid_response_at.is_none() && is_valid_response_event(&event) {
-                    first_valid_response_at = Some(Instant::now());
-                }
-                match event {
-                    ModelEvent::TextDelta(delta) => {
-                        output.push_str(&delta);
+        let mut stream = self.provider.stream(invocation, cancellation.clone());
+        let deadline = tokio::time::sleep(TEST_TIMEOUT);
+        tokio::pin!(deadline);
+        let mut finished = false;
+        let mut deadline_reached = false;
+        loop {
+            tokio::select! {
+                event = stream.next() => {
+                    let Some(event) = event else {
+                        break;
+                    };
+                    let event = event?;
+                    if first_valid_response_at.is_none() && is_valid_response_event(&event) {
+                        first_valid_response_at = Some(Instant::now());
                     }
-                    ModelEvent::Usage(usage) => {
-                        if let Some(tokens) = usage.output_tokens.filter(|tokens| *tokens > 0) {
-                            output_tokens = Some(
-                                output_tokens.map_or(tokens, |current: u64| current.max(tokens)),
-                            );
+                    match event {
+                        ModelEvent::TextDelta(delta) => {
+                            output.push_str(&delta);
                         }
+                        ModelEvent::Usage(usage) => {
+                            if let Some(tokens) = usage.output_tokens.filter(|tokens| *tokens > 0) {
+                                output_tokens = Some(
+                                    output_tokens.map_or(tokens, |current: u64| current.max(tokens)),
+                                );
+                            }
+                        }
+                        ModelEvent::Done(_) => {
+                            finished = true;
+                            break;
+                        }
+                        _ => {}
                     }
-                    ModelEvent::Done(_) => finished = true,
-                    _ => {}
+                }
+                _ = &mut deadline => {
+                    deadline_reached = true;
+                    break;
                 }
             }
-            if cancellation.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            if !finished {
-                return Err(Error::Protocol(
-                    "provider stream ended without Done during connectivity test".into(),
-                ));
-            }
-            Ok(())
-        })
-        .await;
-        match completed {
-            Ok(result) => result?,
-            Err(_) => {
-                cancellation.cancel();
-                self.store
-                    .finish_llm_call(
-                        &call_id,
-                        "error",
-                        None,
-                        started.elapsed().as_millis().min(i64::MAX as u128) as i64,
-                        Some("timeout"),
-                        Some("model connectivity test timed out after 45 seconds"),
-                    )
-                    .await?;
-                return Err(Error::Provider(
-                    "model connectivity test timed out after 45 seconds".into(),
-                ));
-            }
+        }
+        if cancellation.is_cancelled() && !deadline_reached {
+            return Err(Error::Cancelled);
+        }
+        let elapsed_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        if deadline_reached && !connectivity_sample_arrived(first_valid_response_at.is_some()) {
+            self.store
+                .finish_llm_call(
+                    &call_id,
+                    "error",
+                    None,
+                    elapsed_ms,
+                    Some("timeout"),
+                    Some("model connectivity test timed out after 45 seconds"),
+                )
+                .await?;
+            cancellation.cancel();
+            return Err(Error::Provider(
+                "model connectivity test timed out after 45 seconds".into(),
+            ));
+        }
+        if deadline_reached {
+            self.store
+                .finish_llm_call(&call_id, "completed", Some("stop"), elapsed_ms, None, None)
+                .await?;
+            cancellation.cancel();
+        } else if !finished {
+            return Err(Error::Protocol(
+                "provider stream ended without Done during connectivity test".into(),
+            ));
         }
         let elapsed = started.elapsed();
         let output = output.trim().to_string();
@@ -1066,6 +1081,10 @@ fn model_ids(value: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+fn connectivity_sample_arrived(has_valid_response: bool) -> bool {
+    has_valid_response
+}
+
 fn estimate_output_tokens(output: &str) -> u64 {
     let words = output.split_whitespace().count() as u64;
     if words > 0 {
@@ -1074,6 +1093,17 @@ fn estimate_output_tokens(output: &str) -> u64 {
         0
     } else {
         (output.chars().count() as u64).div_ceil(4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connectivity_sample_arrived;
+
+    #[test]
+    fn a_connectivity_deadline_keeps_a_response_that_already_arrived() {
+        assert!(connectivity_sample_arrived(true));
+        assert!(!connectivity_sample_arrived(false));
     }
 }
 
