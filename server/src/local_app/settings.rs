@@ -62,7 +62,7 @@ fn write(settings: &BTreeMap<String, Value>) -> Result<()> {
 pub fn write_proxy_settings(proxy_url: &str) -> Result<()> {
     let mut settings = read()?;
     settings.remove(NO_PROXY_KEY);
-    settings.remove(DISABLE_HTTP2_KEY);
+    settings.insert(DISABLE_HTTP2_KEY.into(), Value::Bool(true));
     settings.insert(KEYS[0].into(), Value::String(proxy_url.into()));
     settings.insert(KEYS[1].into(), Value::String(proxy_url.into()));
     settings.insert(KEYS[2].into(), Value::String("on".into()));
@@ -90,7 +90,7 @@ pub fn settings_match(proxy_url: &str) -> Result<bool> {
             && settings.get(KEYS[1]) == Some(&Value::String(proxy_url.into()))
             && settings.get(KEYS[2]) == Some(&Value::String("on".into()))
             && settings.get(KEYS[3]) == Some(&Value::Bool(true))
-            && settings.get(DISABLE_HTTP2_KEY) != Some(&Value::Bool(true)),
+            && settings.get(DISABLE_HTTP2_KEY) == Some(&Value::Bool(true)),
     )
 }
 

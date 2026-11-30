@@ -7,7 +7,7 @@ use prost::Message;
 
 use crate::Result;
 
-const HTTP2_CONFIG_UNSPECIFIED: i32 = 0;
+const HTTP2_CONFIG_FORCE_ALL_DISABLED: i32 = 1;
 
 #[derive(Clone, PartialEq, Message)]
 struct ServerConfigResponse {
@@ -33,7 +33,7 @@ pub async fn get() -> Result<Response<Body>> {
 fn server_config() -> ServerConfigResponse {
     ServerConfigResponse {
         config_version: "cursor_byok_local_agent_v1".into(),
-        http2_config: HTTP2_CONFIG_UNSPECIFIED,
+        http2_config: HTTP2_CONFIG_FORCE_ALL_DISABLED,
         cli_sandbox_default_enabled: Some(true),
     }
 }
@@ -43,9 +43,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leaves_http2_selection_to_the_client() {
+    fn keeps_cursor_agent_traffic_on_proxied_http1() {
         let config = server_config();
-        assert_eq!(config.http2_config, HTTP2_CONFIG_UNSPECIFIED);
+        assert_eq!(config.http2_config, HTTP2_CONFIG_FORCE_ALL_DISABLED);
         assert_eq!(config.cli_sandbox_default_enabled, Some(true));
     }
 }
