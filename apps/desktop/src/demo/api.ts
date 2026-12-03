@@ -114,7 +114,7 @@ export function installDemoApi() {
     if (path === "/models" && method === "GET") return json(models);
     if (path === "/models" && method === "POST") return json(models);
     if (path === "/models/order") return json(models);
-    if (path === "/models/discover") return json({ models: models.map((model) => model.model_id) });
+    if (path === "/models/discover") return json({ models: models.map((model) => ({ id: model.model_id, price: model.price })) });
     if (path === "/models/import-v0049" && method === "GET") {
       return json({ source: "demo", total: 0, new_models: 0, existing_models: 0, models: [] });
     }
@@ -222,6 +222,7 @@ function createModel({ hash, order, name, type, url, modelId, endpoint = "/v1/re
     anthropic_max_tokens: type === "anthropic" ? 32_000 : null,
     anthropic_thinking_effort: type === "anthropic" ? "high" : null,
     thinking_budget_tokens: null,
+    price: null,
     created_at_ms: FIXED_NOW - order * 86_400_000,
     updated_at_ms: FIXED_NOW,
   };
@@ -254,6 +255,7 @@ function createOverview(params: URLSearchParams): Overview {
       cache_read_tokens: totals.cacheRead,
       cache_write_tokens: totals.cacheWrite,
       output_tokens: totals.output,
+      estimated_cost_micro_usd: 0,
     },
     token_usage_granularity: granularity,
     token_usage_series: series,

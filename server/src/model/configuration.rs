@@ -5,6 +5,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::ModelPrice;
 use crate::{Error, Result};
 
 pub const OPENAI_RESPONSES_ENDPOINT: &str = "/v1/responses";
@@ -120,6 +121,8 @@ pub struct ModelConfigInput {
     #[serde(default)]
     pub anthropic_thinking_effort: Option<String>,
     pub thinking_budget_tokens: Option<u64>,
+    #[serde(default)]
+    pub price: Option<ModelPrice>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -148,6 +151,7 @@ pub struct ModelConfig {
     pub anthropic_max_tokens: Option<u64>,
     pub anthropic_thinking_effort: Option<String>,
     pub thinking_budget_tokens: Option<u64>,
+    pub price: Option<ModelPrice>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -272,6 +276,11 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
         anthropic_max_tokens: positive(input.anthropic_max_tokens, "Anthropic max tokens")?,
         anthropic_thinking_effort,
         thinking_budget_tokens: positive(input.thinking_budget_tokens, "thinking budget")?,
+        price: input
+            .price
+            .as_ref()
+            .map(super::validate_price)
+            .transpose()?,
     };
     resolve_request_url(
         normalized.model_type,

@@ -14,6 +14,7 @@ export type HomeMetricsData = {
   promptTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  estimatedCostUsd?: number;
 };
 
 function formatMetricValue(value: number) {
@@ -75,7 +76,8 @@ export function HomeMetrics({ data, refreshVersion = 0 }: { data: HomeMetricsDat
     cacheRead: priceTokens(data.cacheReadTokens, pricing.cache_read_per_million),
     cacheWrite: priceTokens(data.cacheWriteTokens, pricing.cache_write_per_million),
   };
-  const totalCost = costs.input + costs.output + costs.cacheRead + costs.cacheWrite;
+  const settingsCost = costs.input + costs.output + costs.cacheRead + costs.cacheWrite;
+  const totalCost = data.estimatedCostUsd ?? settingsCost;
   const cacheCost = costs.cacheRead + costs.cacheWrite;
   const cacheTooltip = [
     t("当前：{rate}", { rate: formatRate(defaultCacheHitRate) }),
@@ -106,6 +108,7 @@ export function HomeMetrics({ data, refreshVersion = 0 }: { data: HomeMetricsDat
     t("缓存读写已计入提示词侧统计。"),
   ].join("\n");
   const costTooltip = [
+    t("卡片金额按每张模型自己的价格估算。没有单独价格的模型使用设置页的统一价格。提示词、缓存读取和缓存写入合计超过分界时，整次请求使用更高一档。"),
     t("按配置的 Token 价格估算。"),
     t("缓存统计策略：默认口径（{rate}）", { rate: formatRate(defaultCacheHitRate) }),
     "",

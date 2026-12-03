@@ -1,6 +1,6 @@
 //! Implements control API routing and shared state.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -21,8 +21,8 @@ use crate::{
     model::{
         ContentPart, CursorRunTraceArtifact, CursorRunTraceSummary, LlmCallRequest,
         LlmCallResponseChunk, LlmCallSummary, ModelConfig, ModelConfigInput, ModelInvocation,
-        ModelRequest, ModelSpec, ModelType, Overview, ProjectedContent, ProjectedMessage,
-        PromptSpec, ProviderType, Role,
+        ModelPrice, ModelRequest, ModelSpec, ModelType, Overview, ProjectedContent,
+        ProjectedMessage, PromptSpec, ProviderType, Role,
     },
     plugin::{PluginDescriptor, PluginRegistry, PluginRuntime, PluginRuntimeStatus},
     provider::{is_valid_response_event, ModelEvent, Provider},
@@ -46,8 +46,15 @@ pub struct ControlService {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<ModelPrice>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct DiscoveredModels {
-    pub models: Vec<String>,
+    pub models: Vec<DiscoveredModel>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -884,8 +891,11 @@ async fn discover_models_from_endpoint(
             ))
         }
     };
-    models.sort();
-    models.dedup();
+    attach_channel_prices(client, base_url, api_key, custom_headers, &mut models).await;
+    let models = models
+        .into_iter()
+        .map(|(id, price)| DiscoveredModel { id, price })
+        .collect();
     Ok(DiscoveredModels { models })
 }
 
@@ -968,7 +978,7 @@ async fn openai_models(
     base_url: &str,
     api_key: &str,
     custom_headers: &serde_json::Value,
-) -> Result<Vec<String>> {
+) -> Result<BTreeMap<String, Option<ModelPrice>>> {
     let mut last_error = None;
     for url in model_discovery_urls(base_url)? {
         match openai_models_at(client, url, api_key, custom_headers).await {
@@ -984,7 +994,7 @@ async fn openai_models_at(
     url: Url,
     api_key: &str,
     custom_headers: &serde_json::Value,
-) -> Result<Vec<String>> {
+) -> Result<BTreeMap<String, Option<ModelPrice>>> {
     let mut request = client.get(url);
     if !api_key.is_empty() {
         request = request.bearer_auth(api_key);
@@ -999,7 +1009,7 @@ async fn openai_models_at(
             "model discovery failed ({status}): {body}"
         )));
     }
-    Ok(model_ids(body.get("data").unwrap_or(&body)))
+    Ok(model_entries(body.get("data").unwrap_or(&body)))
 }
 
 async fn anthropic_models(
@@ -1007,7 +1017,7 @@ async fn anthropic_models(
     base_url: &str,
     api_key: &str,
     custom_headers: &serde_json::Value,
-) -> Result<Vec<String>> {
+) -> Result<BTreeMap<String, Option<ModelPrice>>> {
     let mut last_error = None;
     for url in model_discovery_urls(base_url)? {
         match anthropic_models_at(client, url, api_key, custom_headers).await {
@@ -1023,9 +1033,9 @@ async fn anthropic_models_at(
     url: Url,
     api_key: &str,
     custom_headers: &serde_json::Value,
-) -> Result<Vec<String>> {
+) -> Result<BTreeMap<String, Option<ModelPrice>>> {
     let mut after_id = None::<String>;
-    let mut found = BTreeSet::new();
+    let mut found = BTreeMap::new();
     loop {
         let mut request = client
             .get(url.clone())
@@ -1047,7 +1057,9 @@ async fn anthropic_models_at(
                 "model discovery failed ({status}): {body}"
             )));
         }
-        found.extend(model_ids(body.get("data").unwrap_or(&body)));
+        for (id, price) in model_entries(body.get("data").unwrap_or(&body)) {
+            found.entry(id).or_insert(price);
+        }
         if body.get("has_more").and_then(serde_json::Value::as_bool) != Some(true) {
             break;
         }
@@ -1061,24 +1073,76 @@ async fn anthropic_models_at(
             ));
         }
     }
-    Ok(found.into_iter().collect())
+    Ok(found)
 }
 
-fn model_ids(value: &serde_json::Value) -> Vec<String> {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| match item {
-            serde_json::Value::String(id) => Some(id.clone()),
-            serde_json::Value::Object(object) => object
-                .get("id")
-                .or_else(|| object.get("name"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            _ => None,
-        })
-        .collect()
+async fn attach_channel_prices(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    custom_headers: &serde_json::Value,
+    models: &mut BTreeMap<String, Option<ModelPrice>>,
+) {
+    let Ok(url) = Url::parse(base_url) else {
+        return;
+    };
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    if host != "aicodewith.ai" && !host.ends_with(".aicodewith.ai") {
+        return;
+    }
+    let mut request = client.get("https://aicodewith.ai/api/v1/channels/pricing");
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    let Ok(request) = apply_discovery_headers(request, custom_headers) else {
+        return;
+    };
+    let Ok(response) = request.send().await else {
+        tracing::warn!("model price catalog request failed");
+        return;
+    };
+    let status = response.status();
+    let Ok(body) = response.json::<serde_json::Value>().await else {
+        tracing::warn!("model price catalog was not JSON");
+        return;
+    };
+    if !status.is_success() {
+        tracing::warn!(status = %status, "model price catalog was unavailable");
+        return;
+    }
+    for (id, price) in crate::model::parse_pricing_document(&body) {
+        if let Some(slot) = models.get_mut(&id) {
+            *slot = Some(price);
+        }
+    }
+}
+
+fn model_entries(value: &serde_json::Value) -> BTreeMap<String, Option<ModelPrice>> {
+    let mut found = BTreeMap::new();
+    for item in value.as_array().into_iter().flatten() {
+        match item {
+            serde_json::Value::String(id) if !id.trim().is_empty() => {
+                found.entry(id.clone()).or_insert(None);
+            }
+            serde_json::Value::Object(_) => {
+                let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let price = crate::model::parse_catalog_price(item);
+                found.entry(id.to_owned()).or_insert(price);
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 fn connectivity_sample_arrived(has_valid_response: bool) -> bool {

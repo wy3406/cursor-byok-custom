@@ -3,6 +3,27 @@ import type { CommitPromptLocale, Locale } from "../i18n/runtime";
 
 export type ModelType = "openai" | "anthropic";
 
+export interface ModelPriceTier {
+  above_tokens: number;
+  input_per_million: number;
+  output_per_million: number;
+  cache_read_per_million: number;
+  cache_write_per_million: number;
+}
+
+export interface ModelPrice {
+  input_per_million: number;
+  output_per_million: number;
+  cache_read_per_million: number;
+  cache_write_per_million: number;
+  above?: ModelPriceTier | null;
+}
+
+export interface DiscoveredModel {
+  id: string;
+  price?: ModelPrice | null;
+}
+
 export interface Model {
   model_hash: string;
   sort_order: number;
@@ -27,6 +48,7 @@ export interface Model {
   anthropic_max_tokens: number | null;
   anthropic_thinking_effort: string | null;
   thinking_budget_tokens: number | null;
+  price: ModelPrice | null;
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -54,6 +76,7 @@ export interface ModelInput {
   anthropic_max_tokens: number | null;
   anthropic_thinking_effort: string | null;
   thinking_budget_tokens: number | null;
+  price: ModelPrice | null;
 }
 
 export interface ModelDiscoveryInput {
@@ -357,6 +380,7 @@ export interface OverviewMetrics {
   cache_read_tokens: number;
   cache_write_tokens: number;
   output_tokens: number;
+  estimated_cost_micro_usd: number;
 }
 
 export type TokenUsageGranularity = "minute" | "hour" | "day";
@@ -489,7 +513,7 @@ export const api = {
   models: () => request<Model[]>("/models"),
   createModels: (models: ModelInput[]) => request<Model[]>("/models", { method: "POST", body: JSON.stringify({ models }) }),
   reorderModels: (modelHashes: string[]) => request<Model[]>("/models/order", { method: "PUT", body: JSON.stringify({ model_hashes: modelHashes }) }),
-  discoverModels: (input: ModelDiscoveryInput) => request<{ models: string[] }>("/models/discover", { method: "POST", body: JSON.stringify(input) }),
+  discoverModels: (input: ModelDiscoveryInput) => request<{ models: DiscoveredModel[] }>("/models/discover", { method: "POST", body: JSON.stringify(input) }),
   previewV0049Models: () => request<LegacyModelImportPreview>("/models/import-v0049"),
   importV0049Models: () => request<LegacyModelImportResult>("/models/import-v0049", { method: "POST" }),
   updateModel: (hash: string, model: ModelInput) => request<Model>(`/models/${hash}`, { method: "PUT", body: JSON.stringify(model) }),

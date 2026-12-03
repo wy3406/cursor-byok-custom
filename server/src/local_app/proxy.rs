@@ -80,8 +80,18 @@ impl ProxyRuntime {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+        if let Some(mut task) = self.task.take() {
+            // The accept loop leaves as soon as shutdown is signaled, then waits
+            // for every open Cursor stream. Those streams outlive a reconnect,
+            // and dropping the task here would leave the old socket bound.
+            if tokio::time::timeout(std::time::Duration::from_millis(200), &mut task)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Cursor proxy kept the port after shutdown; releasing the listener");
+                task.abort();
+                let _ = task.await;
+            }
         }
         self.url = None;
         self.port = None;
@@ -90,14 +100,25 @@ impl ProxyRuntime {
 
 async fn bind_proxy_listener(requested_port: u16) -> Result<TcpListener> {
     let requested = SocketAddr::from(([127, 0, 0, 1], requested_port));
-    match TcpListener::bind(requested).await {
-        Ok(listener) => Ok(listener),
-        Err(error) if requested_port != 0 => {
-            tracing::warn!(%requested, %error, "configured proxy port unavailable; selecting a random port");
-            Ok(TcpListener::bind("127.0.0.1:0").await?)
-        }
-        Err(error) => Err(error.into()),
+    if requested_port == 0 {
+        return Ok(TcpListener::bind(requested).await?);
     }
+    let mut last_error = None;
+    for _ in 0..20 {
+        match TcpListener::bind(requested).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) => {
+                last_error = Some(error);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+    tracing::warn!(
+        %requested,
+        error = %last_error.expect("bind attempts record an error"),
+        "configured proxy port unavailable; selecting a random port"
+    );
+    Ok(TcpListener::bind("127.0.0.1:0").await?)
 }
 
 #[derive(Clone)]
@@ -221,6 +242,62 @@ mod tests {
             "/auth/stripe_profile",
         ] {
             assert!(is_local_path(path), "{path} must not reach Cursor upstream");
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_releases_the_port_while_a_client_is_still_connected() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut runtime = ProxyRuntime::default();
+        let (_, port) = runtime
+            .start(
+                backend,
+                test_ca(),
+                0,
+                Arc::new(RwLock::new(TabMode::Direct)),
+            )
+            .await
+            .unwrap();
+        let _client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        runtime.stop().await;
+        let (_, rebound) = runtime
+            .start(
+                backend,
+                test_ca(),
+                port,
+                Arc::new(RwLock::new(TabMode::Direct)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebound, port);
+        runtime.stop().await;
+    }
+
+    fn test_ca() -> LoadedCa {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+            KeyUsagePurpose, PKCS_RSA_SHA256,
+        };
+        let key = KeyPair::generate_for(&PKCS_RSA_SHA256).unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        let mut name = DistinguishedName::new();
+        name.push(DnType::CommonName, "Cursor BYOK Test CA");
+        params.distinguished_name = name;
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+        ];
+        let cert = params.self_signed(&key).unwrap();
+        LoadedCa {
+            issuer: Issuer::from_ca_cert_pem(&cert.pem(), key).unwrap(),
         }
     }
 }

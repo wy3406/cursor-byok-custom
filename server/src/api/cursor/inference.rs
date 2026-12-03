@@ -916,11 +916,242 @@ fn configured_subagent_models(
     records
 }
 
+fn spoken_aliases(slug: &str) -> Vec<String> {
+    let slug = slug.trim().to_ascii_lowercase();
+    let mut forms = Vec::new();
+    push_spoken(&mut forms, &slug, &dotted(&slug));
+    if let Some(short) = family_suffix(&slug) {
+        push_spoken(&mut forms, &slug, &short);
+        push_spoken(&mut forms, &slug, &dotted(&short));
+        if let Some(compact) = compact_family(&short) {
+            push_spoken(&mut forms, &slug, &compact);
+        }
+        push_spoken(&mut forms, &slug, &spaced(&short));
+    }
+    push_spoken(&mut forms, &slug, &spaced(&slug));
+    forms
+}
+
+fn push_spoken(forms: &mut Vec<String>, slug: &str, form: &str) {
+    let form = form.trim();
+    if form.is_empty() || form == slug || forms.iter().any(|existing| existing == form) {
+        return;
+    }
+    forms.push(form.to_owned());
+}
+
+fn family_suffix(slug: &str) -> Option<String> {
+    let (vendor, rest) = slug.split_once('-')?;
+    if !matches!(vendor, "claude" | "gemini" | "gpt" | "openai") {
+        return None;
+    }
+    let rest = rest.trim();
+    if rest.starts_with(|character: char| character.is_ascii_alphabetic()) {
+        Some(rest.to_owned())
+    } else {
+        None
+    }
+}
+
+fn dotted(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut output = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '-' {
+            let left = output
+                .chars()
+                .rev()
+                .take_while(|character| character.is_ascii_digit())
+                .count();
+            let mut next = index + 1;
+            while next < chars.len() && chars[next].is_ascii_digit() {
+                next += 1;
+            }
+            if left > 0 && next > index + 1 {
+                output.push('.');
+                index += 1;
+                continue;
+            }
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+    output
+}
+
+fn compact_family(short: &str) -> Option<String> {
+    let (family, rest) = short.split_once('-')?;
+    if family.is_empty()
+        || !family
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+        || !rest.starts_with(|character: char| character.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{family}{}", dotted(rest)))
+}
+
+fn spaced(value: &str) -> String {
+    let tokens: Vec<&str> = value.split('-').filter(|token| !token.is_empty()).collect();
+    if tokens.len() >= 3
+        && tokens[tokens.len() - 1]
+            .chars()
+            .all(|character| character.is_ascii_digit())
+        && tokens[tokens.len() - 2]
+            .chars()
+            .all(|character| character.is_ascii_digit())
+    {
+        let head = tokens[..tokens.len() - 2].join(" ");
+        format!(
+            "{head} {}.{}",
+            tokens[tokens.len() - 2],
+            tokens[tokens.len() - 1]
+        )
+    } else {
+        tokens.join(" ")
+    }
+}
+
+const STALE_SUBAGENT_MODEL_LINES: &[&str] = &[
+    "- claude-opus-5-thinking-high",
+    "- composer-2.5-fast",
+    "- cursor-grok-4.5-low",
+    "- cursor-grok-4.6-high-fast",
+    "- gpt-5.6-sol-medium",
+];
+
+const TASK_MODEL_MARKER: &str =
+    "Choose from the following list only when the user explicitly requests a subagent model:";
+
+fn task_model_guidance(entries: &[(String, Vec<String>)]) -> String {
+    let mut lines = vec![
+        "Subagent model".to_owned(),
+        String::new(),
+        "When the user names a subagent model, set model to the matching slug. Each name after the colon is the same model.".to_owned(),
+    ];
+    for (slug, aliases) in entries {
+        let shown = aliases
+            .iter()
+            .filter(|alias| alias.as_str() != slug)
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if shown.is_empty() {
+            lines.push(format!("- {slug}"));
+        } else {
+            lines.push(format!("- {slug}: {}", shown.join(", ")));
+        }
+    }
+    lines.push(String::new());
+    lines.push("When the user does not name a model, set model to inherit.".to_owned());
+    lines.join("\n")
+}
+
+fn rewrite_task_model_section(description: &str, entries: &[(String, Vec<String>)]) -> String {
+    if entries.is_empty() {
+        return description.to_owned();
+    }
+    let guidance = task_model_guidance(entries);
+    let stripped = description
+        .lines()
+        .filter(|line| !STALE_SUBAGENT_MODEL_LINES.contains(&line.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(marker) = stripped.find(TASK_MODEL_MARKER) {
+        let start = stripped[..marker].rfind("Subagent model").unwrap_or(marker);
+        let tail = &stripped[marker + TASK_MODEL_MARKER.len()..];
+        let end_rel = tail.find("\n\n").unwrap_or(tail.len());
+        let mut output = stripped[..start].trim_end().to_owned();
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        output.push_str(&guidance);
+        let rest = tail[end_rel..].trim_start_matches('\n');
+        if !rest.is_empty() {
+            output.push_str("\n\n");
+            output.push_str(rest);
+        }
+        return output;
+    }
+    format!("{stripped}\n\n{guidance}")
+}
+
+fn apply_task_model_catalog(
+    tool: &mut crate::model::ToolDefinition,
+    entries: &[(String, Vec<String>)],
+) {
+    if tool.name != "Task" || entries.is_empty() {
+        return;
+    }
+    tool.description = rewrite_task_model_section(&tool.description, entries);
+    let Some(node) = tool.parameters.pointer_mut("/properties/model/description") else {
+        return;
+    };
+    let Some(description) = node.as_str() else {
+        return;
+    };
+    let slugs = entries
+        .iter()
+        .map(|(slug, _)| slug.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let stale = "Use \"inherit\" unless the user explicitly requested another listed model.";
+    let mut base = description.replace(stale, "");
+    base.push_str(&format!(
+        " When the user names a model, pass its saved slug: {slugs}. Otherwise pass inherit."
+    ));
+    *node = serde_json::Value::String(base.trim().to_owned());
+}
+
+async fn task_model_entries(
+    registry: &crate::cursor::transport::TransportRegistry,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let stored_models = registry.store().models().await?;
+    let plugin_models = match registry.plugins() {
+        Some(plugins) => plugins.configured_models().await,
+        None => Vec::new(),
+    };
+    let config = subagent_model_config(
+        "",
+        false,
+        configured_subagent_models(&stored_models, &plugin_models),
+    );
+    let Some(config) = config else {
+        return Ok(Vec::new());
+    };
+    Ok(config
+        .models
+        .into_iter()
+        .map(|model| {
+            let aliases = model
+                .legacy_aliases
+                .into_iter()
+                .filter(|alias| !is_sixteen_hex(alias))
+                .collect();
+            (model.slug, aliases)
+        })
+        .collect())
+}
+
 fn subagent_model_config(
     parent_model_id: &str,
     parent_max_mode: bool,
     models: Vec<SubagentModelRecord>,
 ) -> Option<RunInferenceSubagentModelConfig> {
+    let mut reserved = std::collections::BTreeSet::new();
+    for model in &models {
+        let slug = advertised_slug(model);
+        if slug.is_empty() {
+            continue;
+        }
+        if !reserved.insert(slug) {
+            let route_id = model.route_id.trim();
+            if !route_id.is_empty() {
+                reserved.insert(route_id.to_owned());
+            }
+        }
+    }
     let mut entries = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for model in models {
@@ -936,8 +1167,27 @@ fn subagent_model_config(
             slug = route_id.to_owned();
         }
         let mut aliases = Vec::new();
-        for alias in [route_id, model.provider_model_id.trim()] {
-            if alias.is_empty() || alias == slug || aliases.iter().any(|existing| existing == alias)
+        let mut candidates = vec![
+            route_id.to_owned(),
+            model.provider_model_id.trim().to_owned(),
+        ];
+        candidates.extend(spoken_aliases(&slug));
+        for alias in candidates {
+            let alias = alias.trim();
+            if alias.is_empty() || alias == slug || reserved.contains(alias) {
+                continue;
+            }
+            if aliases.iter().any(|existing: &String| existing == alias) {
+                continue;
+            }
+            if entries
+                .iter()
+                .any(|entry: &RunInferenceSubagentModelPolicy| {
+                    entry
+                        .legacy_aliases
+                        .iter()
+                        .any(|existing| existing == alias)
+                })
             {
                 continue;
             }
@@ -1098,6 +1348,16 @@ async fn start_invocation(
         spawn_heartbeats(handle.clone(), heartbeats);
     }
     let mut projected = project_prompt(&request, &routing_text).await?;
+    match task_model_entries(registry).await {
+        Ok(entries) => {
+            for tool in &mut projected.prompt.tools {
+                apply_task_model_catalog(tool, &entries);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "task model list was left unchanged");
+        }
+    }
     apply_requested_parameters(&mut projected.model, &parameters);
     if let Some(model) = &request.requested_model {
         apply_requested_parameters(&mut projected.model, &model.parameters);
@@ -1642,7 +1902,10 @@ mod tests {
         assert!(haiku.valid);
         assert!(!haiku.blocked);
         assert!(!haiku.requires_max_mode);
-        assert_eq!(haiku.legacy_aliases, vec!["haiku-hash".to_owned()]);
+        let mut haiku_aliases = vec!["haiku-hash".to_owned()];
+        haiku_aliases.extend(super::spoken_aliases("claude-haiku-5-5"));
+        assert!(haiku_aliases.iter().any(|alias| alias == "haiku5.5"));
+        assert_eq!(haiku.legacy_aliases, haiku_aliases);
         assert!(config
             .models
             .iter()
@@ -1659,10 +1922,9 @@ mod tests {
         let decoded = super::RunInferencePromptModelMetadata::decode(encoded.as_slice()).unwrap();
         let catalog = decoded.subagent_model_config.expect("catalog");
         assert_eq!(catalog.models[1].slug, "claude-haiku-5-5");
-        assert_eq!(
-            catalog.models[1].legacy_aliases,
-            vec!["haiku-hash".to_owned()]
-        );
+        let mut haiku_aliases = vec!["haiku-hash".to_owned()];
+        haiku_aliases.extend(super::spoken_aliases("claude-haiku-5-5"));
+        assert_eq!(catalog.models[1].legacy_aliases, haiku_aliases);
     }
 
     #[test]
@@ -1699,11 +1961,46 @@ mod tests {
         )
         .expect("catalog");
         assert_eq!(config.models[0].slug, "same-name");
-        assert_eq!(
-            config.models[0].legacy_aliases,
-            vec!["hash-a".to_owned(), "provider-a".to_owned()]
-        );
+        let mut first_aliases = vec!["hash-a".to_owned(), "provider-a".to_owned()];
+        first_aliases.extend(super::spoken_aliases("same-name"));
+        assert_eq!(config.models[0].legacy_aliases, first_aliases);
         assert_eq!(config.models[1].slug, "hash-b");
+    }
+
+    #[test]
+    fn task_description_uses_the_saved_card_instead_of_grok() {
+        let description = "Launch a subagent.\n\nSubagent model\n\nChoose from the following list only when the user explicitly requests a subagent model:\n- inherit\n- cursor-grok-4.6-high-fast\n\nWhen the user does not explicitly specify a model, use inherit.\n\nBackground agents\n\nBackground agents notify when done.";
+        let entries = vec![(
+            "claude-haiku-5-5".to_owned(),
+            super::spoken_aliases("claude-haiku-5-5"),
+        )];
+        let rewritten = super::rewrite_task_model_section(description, &entries);
+        assert!(rewritten.contains("claude-haiku-5-5: "));
+        assert!(rewritten.contains("haiku5.5"));
+        assert!(rewritten.contains("Background agents"));
+        assert!(!rewritten.contains("cursor-grok"));
+        assert!(!rewritten.contains("grok-4.7"));
+        let mut tool = crate::model::ToolDefinition {
+            name: "Task".into(),
+            description: description.into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "model": {
+                        "description": "Use \"inherit\" unless the user explicitly requested another listed model.",
+                        "type": "string"
+                    }
+                }
+            }),
+        };
+        super::apply_task_model_catalog(&mut tool, &entries);
+        let model_description = tool
+            .parameters
+            .pointer("/properties/model/description")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        assert!(model_description.contains("claude-haiku-5-5"));
+        assert!(!model_description.contains("listed model"));
     }
 
     #[test]

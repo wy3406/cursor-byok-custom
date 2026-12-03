@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, configuredPluginModels, type Model, type ModelInput } from "../../shared/api";
+import { api, configuredPluginModels, type DiscoveredModel, type Model, type ModelInput } from "../../shared/api";
 import { CursorCaGate, CursorCaProvider, CursorModelGate, CursorModelProvider } from "./CursorGates";
 import { CursorModelCards, cursorModelGroups, type CursorModelGroup, type CursorModelGrouping } from "./CursorModelCards";
 import { CursorModelEditor, emptyCursorModelDraft, type CursorModelDraft } from "./CursorModelEditor";
@@ -26,7 +26,7 @@ export function CursorSettingsPage() {
   const message = useMessage();
   const [draft, setDraft] = useState<CursorModelDraft | null>(null);
   const [editing, setEditing] = useState<Model | null>(null);
-  const [modelOptions, setModelOptions] = useState<string[]>([]);
+  const [modelOptions, setModelOptions] = useState<DiscoveredModel[]>([]);
   const [discovering, setDiscovering] = useState(false);
   const [caCommand, setCaCommand] = useState<string | null>(null);
   const [waitingForCaRefresh, setWaitingForCaRefresh] = useState(false);
@@ -79,7 +79,7 @@ export function CursorSettingsPage() {
   };
   const openEdit = (model: Model) => {
     setEditing(model);
-    setModelOptions([model.model_id]);
+    setModelOptions([{ id: model.model_id, price: model.price }]);
     setDraft({
       providerId: `builtin/${model.type}`,
       model: modelInput(model),
@@ -100,7 +100,11 @@ export function CursorSettingsPage() {
         custom_headers_enabled: draft.model.custom_headers_enabled,
         custom_headers,
       });
-      setModelOptions([...new Set(result.models)]);
+      setModelOptions(result.models);
+      const found = result.models.find((item) => item.id === draft.model.model_id.trim());
+      if (found?.price) {
+        setDraft({ ...draft, model: { ...draft.model, price: found.price } });
+      }
       return true;
     } catch (cause) {
       message(errorText(cause));

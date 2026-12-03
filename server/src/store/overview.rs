@@ -1,13 +1,16 @@
 //! Provides aggregate data for the control API.
 //! Efficient database aggregates for the desktop overview.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
 use sqlx::Row;
 
 use crate::{
-    model::{Overview, OverviewMetrics, TokenUsageBucket, TokenUsageGranularity},
+    model::{
+        call_cost_micro, ModelPrice, Overview, OverviewMetrics, TokenUsageBucket,
+        TokenUsageGranularity,
+    },
     Result,
 };
 
@@ -73,6 +76,9 @@ impl Store {
         let cache_write_tokens = non_negative(token_row.try_get("cache_write_tokens")?);
         let output_tokens = non_negative(token_row.try_get("output_tokens")?);
         let prompt_tokens = saturating_sum(&[input_tokens, cache_read_tokens, cache_write_tokens]);
+        let estimated_cost_micro_usd = self
+            .estimated_cost_micro(start_ms, end_ms, model_hashes)
+            .await?;
         let metrics = OverviewMetrics {
             llm_calls: call_row.try_get("llm_calls")?,
             successful_calls: call_row.try_get("successful_calls")?,
@@ -83,6 +89,7 @@ impl Store {
             cache_read_tokens,
             cache_write_tokens,
             output_tokens,
+            estimated_cost_micro_usd,
         };
 
         let (token_usage_granularity, bucket_ms, series_start_ms, bucket_count) =
@@ -142,6 +149,67 @@ impl Store {
             token_usage_granularity,
             token_usage_series,
         })
+    }
+
+    async fn estimated_cost_micro(
+        &self,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        model_hashes: Option<&str>,
+    ) -> Result<i64> {
+        let settings = self.pricing_settings().await?;
+        let fallback = ModelPrice::flat(
+            settings.input_per_million,
+            settings.output_per_million,
+            settings.cache_read_per_million,
+            settings.cache_write_per_million,
+        );
+        let mut saved = HashMap::new();
+        for model in self.models().await? {
+            if let Some(price) = model.price {
+                saved.insert(model.model_hash, price);
+            }
+        }
+        let rows = sqlx::query(&format!(
+            "SELECT model_hash,
+                {fresh_input} AS input_tokens,
+                COALESCE(cache_read_tokens, 0) AS cache_read_tokens,
+                COALESCE(cache_write_tokens, 0) AS cache_write_tokens,
+                COALESCE(output_tokens, 0) AS output_tokens
+             FROM llm_calls
+             WHERE (? IS NULL OR created_at_ms >= ?)
+               AND (? IS NULL OR created_at_ms < ?)
+               AND (? IS NULL OR model_hash IN (SELECT value FROM json_each(?)))",
+            fresh_input = fresh_input_sql(),
+        ))
+        .bind(start_ms)
+        .bind(start_ms)
+        .bind(end_ms)
+        .bind(end_ms)
+        .bind(model_hashes)
+        .bind(model_hashes)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut total = 0_i64;
+        for row in rows {
+            let hash: Option<String> = row.try_get("model_hash")?;
+            let price = hash
+                .as_ref()
+                .and_then(|hash| saved.get(hash))
+                .unwrap_or(&fallback);
+            let input = non_negative(row.try_get("input_tokens")?);
+            let cache_read = non_negative(row.try_get("cache_read_tokens")?);
+            let cache_write = non_negative(row.try_get("cache_write_tokens")?);
+            let output = non_negative(row.try_get("output_tokens")?);
+            total = total.saturating_add(call_cost_micro(
+                price,
+                input,
+                cache_read,
+                cache_write,
+                output,
+            ));
+        }
+        Ok(total)
     }
 }
 

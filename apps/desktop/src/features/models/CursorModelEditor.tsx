@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import type { ModelInput, ModelType } from "../../shared/api";
+import type { DiscoveredModel, ModelInput, ModelPrice, ModelType } from "../../shared/api";
 import { defaultCustomHeadersText } from "../../shared/utils/modelDefaults";
 import { modelPresets, presetEndpoint, trimTrailingSlash, type ModelPreset } from "../../shared/utils/modelPresets";
 import { Button } from "../../shared/ui/Button";
@@ -45,6 +45,7 @@ export const emptyCursorModelDraft = (): CursorModelDraft => ({
     anthropic_max_tokens: null,
     anthropic_thinking_effort: "xhigh",
     thinking_budget_tokens: null,
+    price: null,
   },
   openAIExtraParamsText: "{}",
   customHeadersText: defaultCustomHeadersText,
@@ -53,7 +54,7 @@ export const emptyCursorModelDraft = (): CursorModelDraft => ({
 
 export function CursorModelEditor({ draft, modelOptions, discovering, onChange, onDiscover }: {
   draft: CursorModelDraft;
-  modelOptions: string[];
+  modelOptions: DiscoveredModel[];
   discovering: boolean;
   onChange: (draft: CursorModelDraft) => void;
   onDiscover: () => Promise<boolean>;
@@ -90,7 +91,56 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
   const presetModelOptions = modelPresets
     .filter((preset) => trimTrailingSlash(presetEndpoint(preset, draft.model.type).baseUrl) === trimTrailingSlash(draft.model.base_url.trim()))
     .flatMap((preset) => preset.models.map((item) => item.model_id));
-  const combinedOptions = [...new Set([...modelOptions, ...presetModelOptions])];
+  const combinedOptions = [...new Set([...modelOptions.map((item) => item.id), ...presetModelOptions])];
+  const selectModel = (model_id: string) => {
+    const found = modelOptions.find((item) => item.id === model_id);
+    setModel({
+      model_id,
+      display_name: draft.model.display_name || model_id,
+      ...(found?.price ? { price: found.price } : {}),
+    });
+  };
+  const setPriceRate = (key: keyof ModelPrice, raw: string) => {
+    const current = draft.model.price ?? emptyPrice();
+    const value = raw.trim() === "" ? 0 : Number(raw);
+    if (!Number.isFinite(value) || value < 0) return;
+    setModel({ price: { ...current, [key]: value } });
+  };
+  const setAboveTokens = (raw: string) => {
+    const current = draft.model.price ?? emptyPrice();
+    if (raw.trim() === "") {
+      setModel({ price: { ...current, above: null } });
+      return;
+    }
+    const above_tokens = Math.trunc(Number(raw));
+    if (!Number.isSafeInteger(above_tokens) || above_tokens <= 0) return;
+    const previous = current.above;
+    setModel({
+      price: {
+        ...current,
+        above: {
+          above_tokens,
+          input_per_million: previous?.input_per_million ?? current.input_per_million,
+          output_per_million: previous?.output_per_million ?? current.output_per_million,
+          cache_read_per_million: previous?.cache_read_per_million ?? current.cache_read_per_million,
+          cache_write_per_million: previous?.cache_write_per_million ?? current.cache_write_per_million,
+        },
+      },
+    });
+  };
+  const setAboveRate = (key: "input_per_million" | "output_per_million" | "cache_read_per_million" | "cache_write_per_million", raw: string) => {
+    const current = draft.model.price ?? emptyPrice();
+    const above = current.above ?? {
+      above_tokens: 100_000,
+      input_per_million: current.input_per_million,
+      output_per_million: current.output_per_million,
+      cache_read_per_million: current.cache_read_per_million,
+      cache_write_per_million: current.cache_write_per_million,
+    };
+    const value = raw.trim() === "" ? 0 : Number(raw);
+    if (!Number.isFinite(value) || value < 0) return;
+    setModel({ price: { ...current, above: { ...above, [key]: value } } });
+  };
   const discoverModels = async () => {
     if (await onDiscover()) modelCombobox.current?.openAll();
   };
@@ -156,11 +206,20 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
       </div>
       <FormField label="API Key" hint={t("访问模型服务所需的密钥。")}> <SecretTextInput placeholder="sk-xxxxxx" autoComplete="off" value={draft.model.api_key} onChange={(event) => setModel({ api_key: event.target.value })} /></FormField>
 
-      <FormField label={t("模型名称")} hint={t("可以直接输入模型标识，也可以读取接口返回的模型列表。")}><Combobox ref={modelCombobox} value={draft.model.model_id} options={combinedOptions} placeholder="gpt-5" append={<Button className={styles.discoverButton} disabled={discovering || !canDiscover} onClick={() => void discoverModels()}>{discovering ? t("获取中…") : t("获取模型")}</Button>} onChange={(model_id) => setModel({ model_id, display_name: draft.model.display_name || model_id })} /></FormField>
+      <FormField label={t("模型名称")} hint={t("可以直接输入模型标识，也可以读取接口返回的模型列表。")}><Combobox ref={modelCombobox} value={draft.model.model_id} options={combinedOptions} placeholder="gpt-5" append={<Button className={styles.discoverButton} disabled={discovering || !canDiscover} onClick={() => void discoverModels()}>{discovering ? t("获取中…") : t("获取模型")}</Button>} onChange={selectModel} /></FormField>
       <FormField label={t("显示名称")} hint={t("仅用于界面展示，不会改变发送给模型服务的模型名称。")}> <TextInput placeholder={t("例如：主力模型")} value={draft.model.display_name} onChange={(event) => setModel({ display_name: event.target.value })} /></FormField>
       <FormField className={styles.fullWidth} label={t("备注")} hint={t("显示在 Cursor 模型说明中。")}> <TextInput placeholder={t("请输入模型备注")} value={draft.model.tooltip_data} onChange={(event) => setModel({ tooltip_data: event.target.value })} /></FormField>
 
       <FormField label={t("上下文窗口 Token")} hint={t("留空时使用默认值。")}> <TextInput type="number" min={1} step={1} placeholder={t("留空使用默认值")} value={draft.model.context_window_tokens ?? ""} onChange={(event) => setModel({ context_window_tokens: numberValue(event.target.value) })} /></FormField>
+      <FormField label={t("输入价格（$/1M）")} hint={t("留空则使用设置页的统一价格。")}> <TextInput type="number" min={0} step="0.01" placeholder={t("留空使用默认值")} value={rateText(draft.model.price, "input_per_million")} onChange={(event) => setPriceRate("input_per_million", event.target.value)} /></FormField>
+      <FormField label={t("输出价格（$/1M）")}> <TextInput type="number" min={0} step="0.01" value={rateText(draft.model.price, "output_per_million")} onChange={(event) => setPriceRate("output_per_million", event.target.value)} /></FormField>
+      <FormField label={t("缓存读取价格（$/1M）")}> <TextInput type="number" min={0} step="0.01" value={rateText(draft.model.price, "cache_read_per_million")} onChange={(event) => setPriceRate("cache_read_per_million", event.target.value)} /></FormField>
+      <FormField label={t("缓存写入价格（$/1M）")}> <TextInput type="number" min={0} step="0.01" value={rateText(draft.model.price, "cache_write_per_million")} onChange={(event) => setPriceRate("cache_write_per_million", event.target.value)} /></FormField>
+      <FormField label={t("输入超过（Token）")} hint={t("一次请求的提示词、缓存读取和缓存写入合计超过这个数量时，整次请求改用下面的价格。")}> <TextInput type="number" min={1} step={1} placeholder={t("留空使用默认值")} value={draft.model.price?.above?.above_tokens ?? ""} onChange={(event) => setAboveTokens(event.target.value)} /></FormField>
+      <FormField label={t("超过分界后的输入价格（$/1M）")}> <TextInput type="number" min={0} step="0.01" value={aboveText(draft.model.price, "input_per_million")} onChange={(event) => setAboveRate("input_per_million", event.target.value)} /></FormField>
+      <FormField label={t("超过分界后的输出价格（$/1M）")}> <TextInput type="number" min={0} step="0.01" value={aboveText(draft.model.price, "output_per_million")} onChange={(event) => setAboveRate("output_per_million", event.target.value)} /></FormField>
+      <FormField label={t("超过分界后的缓存读取价格（$/1M）")}> <TextInput type="number" min={0} step="0.01" value={aboveText(draft.model.price, "cache_read_per_million")} onChange={(event) => setAboveRate("cache_read_per_million", event.target.value)} /></FormField>
+      <FormField label={t("超过分界后的缓存写入价格（$/1M）")}> <TextInput type="number" min={0} step="0.01" value={aboveText(draft.model.price, "cache_write_per_million")} onChange={(event) => setAboveRate("cache_write_per_million", event.target.value)} /></FormField>
       {draft.model.type === "openai" ? <>
         <FormField label={t("最大输出 Token")} hint={t("留空时使用默认值。")}> <TextInput type="number" min={1} step={1} placeholder={t("留空使用默认值")} value={draft.model.max_completion_tokens ?? ""} onChange={(event) => setModel({ max_completion_tokens: numberValue(event.target.value) })} /></FormField>
         <FormField label={t("推理强度")}> <Select ariaLabel={t("推理强度")} value={draft.model.reasoning_effort ?? ""} options={effortOptions(true)} onChange={(value) => setModel({ reasoning_effort: value || null })} /></FormField>
@@ -216,4 +275,22 @@ function effortOptions(optional: boolean) {
     { value: "xhigh", label: "Extra High" },
     { value: "max", label: "Max" },
   ];
+}
+
+function emptyPrice(): ModelPrice {
+  return {
+    input_per_million: 0,
+    output_per_million: 0,
+    cache_read_per_million: 0,
+    cache_write_per_million: 0,
+    above: null,
+  };
+}
+
+function rateText(price: ModelPrice | null, key: "input_per_million" | "output_per_million" | "cache_read_per_million" | "cache_write_per_million") {
+  return price ? String(price[key]) : "";
+}
+
+function aboveText(price: ModelPrice | null, key: "input_per_million" | "output_per_million" | "cache_read_per_million" | "cache_write_per_million") {
+  return price?.above ? String(price.above[key]) : "";
 }
