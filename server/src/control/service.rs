@@ -1160,17 +1160,6 @@ fn estimate_output_tokens(output: &str) -> u64 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::connectivity_sample_arrived;
-
-    #[test]
-    fn a_connectivity_deadline_keeps_a_response_that_already_arrived() {
-        assert!(connectivity_sample_arrived(true));
-        assert!(!connectivity_sample_arrived(false));
-    }
-}
-
 fn apply_discovery_headers(
     mut request: reqwest::RequestBuilder,
     headers: &serde_json::Value,
@@ -1192,4 +1181,15 @@ fn apply_discovery_headers(
         request = request.header(name, value);
     }
     Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connectivity_sample_arrived;
+
+    #[test]
+    fn a_connectivity_deadline_keeps_a_response_that_already_arrived() {
+        assert!(connectivity_sample_arrived(true));
+        assert!(!connectivity_sample_arrived(false));
+    }
 }

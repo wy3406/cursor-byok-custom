@@ -6,7 +6,7 @@
 //! frames: run_ready, then invocation text, the turn id, then invocation_end.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Read,
     sync::OnceLock,
     time::Duration,
@@ -66,6 +66,7 @@ struct Session {
     parameters: Vec<InferenceModelParameterValue>,
     generation: CancellationToken,
     heartbeats: CancellationToken,
+    grok_slugs: Vec<String>,
 }
 
 impl Session {
@@ -73,6 +74,7 @@ impl Session {
         model_id: String,
         routing_text: String,
         parameters: Vec<InferenceModelParameterValue>,
+        grok_slugs: Vec<String>,
     ) -> Self {
         Self {
             model_id,
@@ -80,6 +82,7 @@ impl Session {
             parameters,
             generation: CancellationToken::new(),
             heartbeats: CancellationToken::new(),
+            grok_slugs,
         }
     }
 }
@@ -916,10 +919,108 @@ fn configured_subagent_models(
     records
 }
 
+fn cursor_grok_slugs() -> Vec<String> {
+    const TIERS: &[&str] = &["low", "medium", "high", "xhigh"];
+    let mut slugs = Vec::with_capacity(TIERS.len() * 4);
+    for tier in TIERS {
+        for speed in ["", "-fast"] {
+            slugs.push(format!("grok-4.7-{tier}{speed}"));
+            slugs.push(format!("cursor-grok-4.6-{tier}{speed}"));
+        }
+    }
+    slugs
+}
+
+fn grok_seed_slugs() -> Vec<String> {
+    let mut slugs = cursor_grok_slugs();
+    slugs.push("cursor-grok-4.5-low".to_owned());
+    slugs.sort();
+    slugs.dedup();
+    slugs
+}
+
+fn grok_slugs_for(observed: Option<&BTreeSet<String>>) -> Vec<String> {
+    match observed {
+        Some(slugs) => slugs.iter().cloned().collect(),
+        None => grok_seed_slugs(),
+    }
+}
+
+fn observed_grok_slot() -> &'static std::sync::Mutex<Option<BTreeSet<String>>> {
+    static SLOT: OnceLock<std::sync::Mutex<Option<BTreeSet<String>>>> = OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn grok_slugs_for_catalog() -> Vec<String> {
+    let observed = observed_grok_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    grok_slugs_for(observed.as_ref())
+}
+
+fn remember_task_grok_slugs(tools: &[InferenceAgentTool]) {
+    for tool in tools {
+        if !tool.name.eq_ignore_ascii_case("Task") {
+            continue;
+        }
+        let Some(found) = observed_grok_slugs(&tool.description) else {
+            continue;
+        };
+        *observed_grok_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(found);
+        return;
+    }
+}
+
+fn observed_grok_slugs(description: &str) -> Option<BTreeSet<String>> {
+    let marker_at = description.find(TASK_MODEL_MARKER)?;
+    let tail = &description[marker_at + TASK_MODEL_MARKER.len()..];
+    let section = match tail.find("\n\n") {
+        Some(end) => &tail[..end],
+        None => tail,
+    };
+    let mut found = BTreeSet::new();
+    for line in section.lines() {
+        let line = line.trim().trim_start_matches(['-', '*']).trim();
+        if line.is_empty() || line.eq_ignore_ascii_case("inherit") {
+            continue;
+        }
+        let slug = line
+            .split([':', ','])
+            .next()
+            .unwrap_or(line)
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        let slug = slug.trim().trim_matches('`').to_ascii_lowercase();
+        if is_grok_series_slug(&slug) {
+            found.insert(slug);
+        }
+    }
+    Some(found)
+}
+
+fn is_grok_series_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && !slug.contains(char::is_whitespace)
+        && (slug.starts_with("grok-") || slug.starts_with("cursor-grok-"))
+}
+
 fn spoken_aliases(slug: &str) -> Vec<String> {
     let slug = slug.trim().to_ascii_lowercase();
     let mut forms = Vec::new();
-    push_spoken(&mut forms, &slug, &dotted(&slug));
+    let dotted_slug = dotted(&slug);
+    push_spoken(&mut forms, &slug, &dotted_slug);
+    if slug.starts_with("grok-") || slug.starts_with("cursor-grok-") {
+        push_spoken(&mut forms, &slug, &spaced(&dotted_slug));
+        if let Some(rest) = dotted_slug.strip_prefix("cursor-") {
+            push_spoken(&mut forms, &slug, rest);
+            push_spoken(&mut forms, &slug, &spaced(rest));
+        }
+        return forms;
+    }
     if let Some(short) = family_suffix(&slug) {
         push_spoken(&mut forms, &slug, &short);
         push_spoken(&mut forms, &slug, &dotted(&short));
@@ -1099,13 +1200,14 @@ fn apply_task_model_catalog(
     let stale = "Use \"inherit\" unless the user explicitly requested another listed model.";
     let mut base = description.replace(stale, "");
     base.push_str(&format!(
-        " When the user names a model, pass its saved slug: {slugs}. Otherwise pass inherit."
+        " When the user names a model, pass its slug from this list: {slugs}. Otherwise pass inherit."
     ));
     *node = serde_json::Value::String(base.trim().to_owned());
 }
 
 async fn task_model_entries(
     registry: &crate::cursor::transport::TransportRegistry,
+    grok_slugs: &[String],
 ) -> Result<Vec<(String, Vec<String>)>> {
     let stored_models = registry.store().models().await?;
     let plugin_models = match registry.plugins() {
@@ -1116,6 +1218,7 @@ async fn task_model_entries(
         "",
         false,
         configured_subagent_models(&stored_models, &plugin_models),
+        grok_slugs,
     );
     let Some(config) = config else {
         return Ok(Vec::new());
@@ -1138,7 +1241,15 @@ fn subagent_model_config(
     parent_model_id: &str,
     parent_max_mode: bool,
     models: Vec<SubagentModelRecord>,
+    grok_slugs: &[String],
 ) -> Option<RunInferenceSubagentModelConfig> {
+    let models = grok_slugs
+        .iter()
+        .map(|slug| slug.trim())
+        .filter(|slug| !slug.is_empty())
+        .map(|slug| subagent_record("", slug, slug))
+        .chain(models)
+        .collect::<Vec<_>>();
     let mut reserved = std::collections::BTreeSet::new();
     for model in &models {
         let slug = advertised_slug(model);
@@ -1268,7 +1379,13 @@ async fn open_run(
         previous.generation.cancel();
     }
     let parameters = model.parameters.clone();
-    let session = Session::new(model.model_id.clone(), routing_text, parameters);
+    let grok_slugs = grok_slugs_for_catalog();
+    let session = Session::new(
+        model.model_id.clone(),
+        routing_text,
+        parameters,
+        grok_slugs.clone(),
+    );
     let heartbeats = session.heartbeats.clone();
     table.insert(handle.request_id().to_owned(), session);
     drop(table);
@@ -1294,6 +1411,7 @@ async fn open_run(
         &model_id,
         model.max_mode,
         configured_subagent_models(&stored_models, &plugin_models),
+        &grok_slugs,
     );
     if !emit(
         handle,
@@ -1325,12 +1443,19 @@ async fn start_invocation(
 ) -> Result<()> {
     let request = stream_request(&invoke)?;
     let invocation_id = invoke.invocation_id.clone();
-    let (model_id, routing_text, parameters, cancel, heartbeats) = {
+    let (model_id, routing_text, parameters, cancel, heartbeats, grok_slugs) = {
         let mut table = sessions().lock().await;
         let created = !table.contains_key(handle.request_id());
         let session = table
             .entry(handle.request_id().to_owned())
-            .or_insert_with(|| Session::new(String::new(), String::new(), Vec::new()));
+            .or_insert_with(|| {
+                Session::new(
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    grok_slugs_for_catalog(),
+                )
+            });
         if session.model_id.is_empty() {
             session.model_id = request_model_id(&request);
         }
@@ -1342,13 +1467,14 @@ async fn start_invocation(
             session.parameters.clone(),
             session.generation.clone(),
             created.then(|| session.heartbeats.clone()),
+            session.grok_slugs.clone(),
         )
     };
     if let Some(heartbeats) = heartbeats {
         spawn_heartbeats(handle.clone(), heartbeats);
     }
     let mut projected = project_prompt(&request, &routing_text).await?;
-    match task_model_entries(registry).await {
+    match task_model_entries(registry, &grok_slugs).await {
         Ok(entries) => {
             for tool in &mut projected.prompt.tools {
                 apply_task_model_catalog(tool, &entries);
@@ -1358,6 +1484,7 @@ async fn start_invocation(
             tracing::warn!(%error, "task model list was left unchanged");
         }
     }
+    remember_task_grok_slugs(&request.tools);
     apply_requested_parameters(&mut projected.model, &parameters);
     if let Some(model) = &request.requested_model {
         apply_requested_parameters(&mut projected.model, &model.parameters);
@@ -1885,6 +2012,7 @@ mod tests {
                 super::subagent_record("parent-hash", "claude-sonnet-5-5", "claude-sonnet-5-5"),
                 super::subagent_record("haiku-hash", "claude-haiku-5-5", "claude-haiku-5-5"),
             ],
+            &super::grok_seed_slugs(),
         )
         .expect("configured models produce a catalog");
         assert_eq!(config.force_policy, "none");
@@ -1892,7 +2020,11 @@ mod tests {
         assert!(!config.task_tool_omitted);
         assert!(config.parent_max_mode);
         assert_eq!(config.parent_requested_model_name, "parent-hash");
-        assert_eq!(config.models.len(), 2);
+        assert!(config.models.len() >= 2);
+        assert!(config
+            .models
+            .iter()
+            .any(|model| model.slug == "claude-sonnet-5-5"));
         let haiku = config
             .models
             .iter()
@@ -1921,10 +2053,14 @@ mod tests {
         );
         let decoded = super::RunInferencePromptModelMetadata::decode(encoded.as_slice()).unwrap();
         let catalog = decoded.subagent_model_config.expect("catalog");
-        assert_eq!(catalog.models[1].slug, "claude-haiku-5-5");
+        let haiku = catalog
+            .models
+            .iter()
+            .find(|model| model.slug == "claude-haiku-5-5")
+            .expect("haiku");
         let mut haiku_aliases = vec!["haiku-hash".to_owned()];
         haiku_aliases.extend(super::spoken_aliases("claude-haiku-5-5"));
-        assert_eq!(catalog.models[1].legacy_aliases, haiku_aliases);
+        assert_eq!(haiku.legacy_aliases, haiku_aliases);
     }
 
     #[test]
@@ -1937,15 +2073,100 @@ mod tests {
                 "claude-haiku-5-5",
                 "claude-haiku-5-5",
             )],
+            &super::grok_seed_slugs(),
         )
         .expect("catalog");
+        let slugs = config
+            .models
+            .iter()
+            .map(|model| model.slug.as_str())
+            .collect::<Vec<_>>();
+        assert!(slugs.contains(&"claude-haiku-5-5"));
+        assert_eq!(
+            slugs
+                .iter()
+                .filter(|slug| **slug == "grok-4.7-high")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn gpt_sol_can_start_a_cursor_grok_subagent() {
+        let config = super::subagent_model_config(
+            "gpt-6.2-sol",
+            false,
+            vec![super::subagent_record(
+                "haiku-hash",
+                "claude-haiku-5-5",
+                "claude-haiku-5-5",
+            )],
+            &super::grok_seed_slugs(),
+        )
+        .expect("catalog");
+        let grok = config
+            .models
+            .iter()
+            .find(|model| model.slug == "grok-4.7-high-fast")
+            .expect("grok 4.7 high fast");
+        assert!(grok.advertised);
+        assert!(grok.valid);
+        assert!(!grok.blocked);
+        assert!(grok
+            .legacy_aliases
+            .iter()
+            .any(|alias| alias == "grok 4.7 high fast"));
+        let haiku = config
+            .models
+            .iter()
+            .find(|model| model.slug == "claude-haiku-5-5")
+            .expect("saved card");
+        assert!(haiku
+            .legacy_aliases
+            .iter()
+            .all(|alias| !alias.contains("grok")));
+        assert!(config
+            .models
+            .iter()
+            .any(|model| model.slug == "gpt-6.2-sol"));
+        assert!(config
+            .models
+            .iter()
+            .any(|model| model.slug == "cursor-grok-4.6-high-fast"));
+    }
+
+    #[test]
+    fn cursor_grok_parent_can_start_a_saved_byok_card() {
+        let config = super::subagent_model_config(
+            "grok-4.7-high-fast",
+            false,
+            vec![super::subagent_record(
+                "haiku-hash",
+                "claude-haiku-5-5",
+                "claude-haiku-5-5",
+            )],
+            &super::grok_seed_slugs(),
+        )
+        .expect("catalog");
+        let haiku = config
+            .models
+            .iter()
+            .find(|model| model.slug == "claude-haiku-5-5")
+            .expect("saved card");
+        assert!(haiku.advertised);
+        assert!(haiku.valid);
+        assert!(haiku.legacy_aliases.iter().any(|alias| alias == "haiku5.5"));
+        assert!(config
+            .models
+            .iter()
+            .any(|model| model.slug == "grok-4.7-high-fast"));
         assert_eq!(
             config
                 .models
                 .iter()
-                .map(|model| model.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec!["claude-haiku-5-5", "grok-4.7-high"]
+                .filter(|model| model.slug == "grok-4.7-high-fast")
+                .count(),
+            1
         );
     }
 
@@ -1958,13 +2179,59 @@ mod tests {
                 super::subagent_record("hash-a", "same-name", "provider-a"),
                 super::subagent_record("hash-b", "same-name", "provider-b"),
             ],
+            &super::grok_seed_slugs(),
         )
         .expect("catalog");
-        assert_eq!(config.models[0].slug, "same-name");
+        let first = config
+            .models
+            .iter()
+            .find(|model| model.slug == "same-name")
+            .expect("first card");
         let mut first_aliases = vec!["hash-a".to_owned(), "provider-a".to_owned()];
         first_aliases.extend(super::spoken_aliases("same-name"));
-        assert_eq!(config.models[0].legacy_aliases, first_aliases);
-        assert_eq!(config.models[1].slug, "hash-b");
+        assert_eq!(first.legacy_aliases, first_aliases);
+        assert!(config.models.iter().any(|model| model.slug == "hash-b"));
+    }
+
+    #[test]
+    fn a_saved_card_keeps_its_route_id_when_the_display_name_is_a_grok_slug() {
+        let config = super::subagent_model_config(
+            "gpt-6.2-sol",
+            false,
+            vec![super::subagent_record(
+                "card-hash",
+                "grok-4.7-high-fast",
+                "grok-4.7-high-fast",
+            )],
+            &super::grok_seed_slugs(),
+        )
+        .expect("catalog");
+        let grok = config
+            .models
+            .iter()
+            .find(|model| model.slug == "grok-4.7-high-fast")
+            .expect("cursor grok");
+        assert!(grok
+            .legacy_aliases
+            .iter()
+            .any(|alias| alias == "grok 4.7 high fast"));
+        let card = config
+            .models
+            .iter()
+            .find(|model| model.slug == "card-hash")
+            .expect("saved card");
+        assert!(card
+            .legacy_aliases
+            .iter()
+            .all(|alias| alias != "grok-4.7-high-fast"));
+        assert_eq!(
+            config
+                .models
+                .iter()
+                .filter(|model| model.slug == "grok-4.7-high-fast")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -2000,7 +2267,29 @@ mod tests {
             .and_then(|value| value.as_str())
             .unwrap_or("");
         assert!(model_description.contains("claude-haiku-5-5"));
+        assert!(model_description.contains("slug from this list"));
         assert!(!model_description.contains("listed model"));
+    }
+
+    #[test]
+    fn task_description_lists_the_announced_card_and_grok_slug() {
+        let description = "Launch a subagent.\n\nSubagent model\n\nChoose from the following list only when the user explicitly requests a subagent model:\n- inherit\n- cursor-grok-4.8-high\n\nBackground agents\n\nBackground agents notify when done.";
+        let entries = vec![
+            (
+                "claude-haiku-5-5".to_owned(),
+                super::spoken_aliases("claude-haiku-5-5"),
+            ),
+            (
+                "grok-4.7-high-fast".to_owned(),
+                super::spoken_aliases("grok-4.7-high-fast"),
+            ),
+        ];
+        let rewritten = super::rewrite_task_model_section(description, &entries);
+        assert!(rewritten.contains("claude-haiku-5-5"));
+        assert!(rewritten.contains("grok-4.7-high-fast"));
+        assert!(rewritten.contains("set model to inherit"));
+        assert!(!rewritten.contains("cursor-grok-4.8-high"));
+        assert!(rewritten.contains("Background agents"));
     }
 
     #[test]
@@ -2032,8 +2321,69 @@ mod tests {
     }
 
     #[test]
-    fn subagent_model_config_stays_absent_without_models() {
-        assert!(super::subagent_model_config("", false, Vec::new()).is_none());
+    fn subagent_model_config_keeps_cursor_grok_without_saved_cards() {
+        let config = super::subagent_model_config("", false, Vec::new(), &super::grok_seed_slugs())
+            .expect("grok catalog");
+        assert!(config
+            .models
+            .iter()
+            .any(|model| model.slug == "grok-4.7-high-fast"));
+        assert!(config
+            .models
+            .iter()
+            .any(|model| model.slug == "cursor-grok-4.5-low"));
+    }
+
+    #[test]
+    fn grok_slugs_follow_the_client_list_after_it_is_seen() {
+        assert!(super::grok_slugs_for(None)
+            .iter()
+            .any(|slug| slug == "cursor-grok-4.5-low"));
+        assert!(super::grok_slugs_for(None)
+            .iter()
+            .any(|slug| slug == "grok-4.7-high-fast"));
+        let seen = std::collections::BTreeSet::from(["cursor-grok-4.8-high".to_owned()]);
+        assert_eq!(
+            super::grok_slugs_for(Some(&seen)),
+            vec!["cursor-grok-4.8-high".to_owned()]
+        );
+        let none_listed = std::collections::BTreeSet::new();
+        assert!(super::grok_slugs_for(Some(&none_listed)).is_empty());
+    }
+
+    #[test]
+    fn observed_grok_slugs_reads_only_grok_bullets() {
+        let description = format!(
+            "Launch.\n\nSubagent model\n\n{}\n- inherit\n- cursor-grok-4.8-high: grok 4.8 high\n- composer-2.5-fast\n- grok\n\nBackground\n",
+            super::TASK_MODEL_MARKER
+        );
+        let found = super::observed_grok_slugs(&description).expect("marker");
+        assert!(found.contains("cursor-grok-4.8-high"));
+        assert!(!found.iter().any(|slug| slug.contains("composer")));
+        assert!(!found.contains("grok"));
+        assert!(super::observed_grok_slugs("no marker").is_none());
+    }
+
+    #[test]
+    fn remember_task_grok_slugs_keeps_the_client_list_for_the_next_catalog() {
+        let previous = super::observed_grok_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let tool = crate::cursor::protocol::proto::inference::v1::InferenceAgentTool {
+            name: "Task".into(),
+            description: format!(
+                "Launch.\n\nSubagent model\n\n{}\n- cursor-grok-4.8-high\n\nBackground\n",
+                super::TASK_MODEL_MARKER
+            ),
+            parameters: Vec::new(),
+        };
+        super::remember_task_grok_slugs(&[tool]);
+        let slugs = super::grok_slugs_for_catalog();
+        *super::observed_grok_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = previous;
+        assert_eq!(slugs, vec!["cursor-grok-4.8-high".to_owned()]);
     }
 
     #[test]
