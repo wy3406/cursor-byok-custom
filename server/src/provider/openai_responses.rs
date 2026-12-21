@@ -113,6 +113,8 @@ impl Provider for OpenAiResponsesProvider {
             futures_util::pin_mut!(source);
             let mut text_open = false;
             let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut saw_usage = false;
             let mut thinking_open = false;
             let mut reasoning_delta_indexes = std::collections::BTreeSet::<usize>::new();
             let mut unindexed_reasoning_delta = false;
@@ -162,6 +164,7 @@ impl Provider for OpenAiResponsesProvider {
                                 &mut reasoning_delta_indexes,
                                 &mut unindexed_reasoning_delta,
                             );
+                            reasoning.push_str(delta);
                             yield ModelEvent::ThinkingDelta(delta.into());
                         }
                     }
@@ -267,7 +270,6 @@ impl Provider for OpenAiResponsesProvider {
                     }
                     "response.completed" | "response.incomplete" => {
                         let response = value.get("response").unwrap_or(&Value::Null);
-                        if let Some(usage) = response.get("usage") { yield ModelEvent::Usage(responses_usage(usage)); }
                         for event in unseen_reasoning_events(response, &mut reasoning_items, &mut thinking_open) { yield event; }
                         if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
                         if text_open { text_open = false; yield ModelEvent::TextEnd; }
@@ -276,6 +278,18 @@ impl Provider for OpenAiResponsesProvider {
                             saw_tool = true;
                         }
                         for event in tool_events { yield event; }
+                        let reported = response
+                            .get("usage")
+                            .filter(|usage| !usage.is_null())
+                            .map(responses_usage);
+                        let usage = match reported {
+                            Some(usage) if usage_has_token_counts(&usage) => usage,
+                            _ => estimated_responses_usage(&request, &text, &reasoning, &reasoning_items, &tools),
+                        };
+                        if usage_has_token_counts(&usage) || reported.is_some() {
+                            saw_usage = true;
+                            yield ModelEvent::Usage(usage);
+                        }
                         terminal = true;
                         if !reasoning_items.is_empty() {
                             yield ModelEvent::ProviderReplayState(
@@ -308,6 +322,12 @@ impl Provider for OpenAiResponsesProvider {
                 }
                 for event in tool_events { yield event; }
                 terminal = true;
+                if !saw_usage {
+                    let usage = estimated_responses_usage(&request, &text, &reasoning, &reasoning_items, &tools);
+                    if usage_has_token_counts(&usage) {
+                        yield ModelEvent::Usage(usage);
+                    }
+                }
                 if !reasoning_items.is_empty() {
                     yield ModelEvent::ProviderReplayState(crate::model::ProviderReplayState {
                         provider_kind: "openai_responses".into(),
@@ -1300,39 +1320,141 @@ fn required_u64(value: &Value, name: &str) -> Result<u64> {
 }
 
 pub(crate) fn responses_usage(value: &Value) -> Usage {
-    let input_tokens = value.get("input_tokens").and_then(Value::as_u64);
+    let input_tokens = super::first_reported_u64(
+        value,
+        &[
+            "/input_tokens",
+            "/prompt_tokens",
+            "/promptTokenCount",
+            "/total_input_tokens",
+        ],
+    );
+    let output_tokens = super::first_reported_u64(
+        value,
+        &[
+            "/output_tokens",
+            "/completion_tokens",
+            "/candidatesTokenCount",
+            "/total_output_tokens",
+        ],
+    );
+    let total_tokens = super::first_reported_u64(value, &["/total_tokens", "/totalTokenCount"]);
+    let cache_read_tokens = super::first_reported_u64(
+        value,
+        &[
+            "/cache_read_input_tokens",
+            "/total_cached_tokens",
+            "/cachedContentTokenCount",
+            "/input_tokens_details/cached_tokens",
+            "/prompt_tokens_details/cached_tokens",
+        ],
+    );
+    let cache_write_tokens = super::first_reported_u64(
+        value,
+        &[
+            "/cache_creation_input_tokens",
+            "/input_tokens_details/cache_write_tokens",
+            "/input_tokens_details/cache_creation_tokens",
+            "/input_tokens_details/cache_creation_input_tokens",
+            "/cache_write_tokens",
+        ],
+    );
+    let reasoning_tokens = super::first_reported_u64(
+        value,
+        &[
+            "/output_tokens_details/reasoning_tokens",
+            "/completion_tokens_details/reasoning_tokens",
+            "/thoughtsTokenCount",
+            "/total_thought_tokens",
+        ],
+    );
     Usage {
         input_tokens,
-        context_input_tokens: input_tokens,
-        output_tokens: value.get("output_tokens").and_then(Value::as_u64),
-        total_tokens: value.get("total_tokens").and_then(Value::as_u64),
-        cache_read_tokens: super::first_reported_u64(
-            value,
-            &[
-                "/input_tokens_details/cached_tokens",
-                "/prompt_tokens_details/cached_tokens",
-            ],
+        context_input_tokens: responses_context_tokens(
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
         ),
-        cache_write_tokens: super::first_reported_u64(
-            value,
-            &[
-                "/input_tokens_details/cache_write_tokens",
-                "/input_tokens_details/cache_creation_tokens",
-                "/input_tokens_details/cache_creation_input_tokens",
-                "/cache_creation_input_tokens",
-                "/cache_write_tokens",
-            ],
-        ),
-        reasoning_tokens: value
-            .pointer("/output_tokens_details/reasoning_tokens")
-            .and_then(Value::as_u64),
+        output_tokens,
+        total_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
     }
+}
+
+fn usage_has_token_counts(usage: &Usage) -> bool {
+    usage.input_tokens.unwrap_or(0) > 0
+        || usage.output_tokens.unwrap_or(0) > 0
+        || usage.total_tokens.unwrap_or(0) > 0
+}
+
+fn estimated_responses_usage(
+    request: &crate::model::ModelRequest,
+    text: &str,
+    reasoning: &str,
+    reasoning_items: &[Value],
+    tools: &std::collections::BTreeMap<usize, ResponseToolState>,
+) -> Usage {
+    let input_tokens = crate::model::estimate_context_tokens(&request.prompt, &request.history);
+    let mut output_tokens = crate::model::estimate_text_tokens(text);
+    if reasoning.trim().is_empty() {
+        for item in reasoning_items {
+            output_tokens = output_tokens.saturating_add(
+                crate::model::estimate_text_tokens(&reasoning_visible_text(item)),
+            );
+        }
+    } else {
+        output_tokens = output_tokens.saturating_add(crate::model::estimate_text_tokens(reasoning));
+    }
+    for tool in tools.values() {
+        output_tokens = output_tokens
+            .saturating_add(crate::model::estimate_text_tokens(&tool.arguments));
+    }
+    Usage {
+        input_tokens: Some(input_tokens),
+        context_input_tokens: Some(input_tokens),
+        output_tokens: Some(output_tokens),
+        total_tokens: Some(input_tokens.saturating_add(output_tokens)),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+    }
+}
+
+/// OpenAI reports cached tokens inside `input_tokens`. Gemini and Anthropic-shaped
+/// usage report them beside `input_tokens`. `total_tokens` tells the two apart.
+fn responses_context_tokens(
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+) -> Option<u64> {
+    let input = input_tokens?;
+    let cache = cache_read_tokens
+        .unwrap_or_default()
+        .saturating_add(cache_write_tokens.unwrap_or_default());
+    if cache == 0 {
+        return Some(input);
+    }
+    let output = output_tokens.unwrap_or_default();
+    let with_cache = input.saturating_add(cache).saturating_add(output);
+    if total_tokens == Some(with_cache) && total_tokens != Some(input.saturating_add(output)) {
+        return Some(input.saturating_add(cache));
+    }
+    Some(input)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ModelSpec, ProviderReplayState};
+    use crate::model::{
+        ContentPart, ModelRequest, ModelSpec, ProjectedContent, ProjectedMessage, PromptSpec,
+        ProviderReplayState, Role,
+    };
     use crate::provider::ModelEvent;
 
     #[test]
@@ -1596,6 +1718,53 @@ mod tests {
     }
 
     #[test]
+    fn all_zero_responses_usage_has_no_token_counts() {
+        let usage = responses_usage(&json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0
+        }));
+        assert!(!usage_has_token_counts(&usage));
+    }
+
+    #[test]
+    fn positive_responses_usage_has_token_counts() {
+        let usage = responses_usage(&json!({
+            "input_tokens": 1000,
+            "output_tokens": 10,
+            "total_tokens": 1010
+        }));
+        assert!(usage_has_token_counts(&usage));
+    }
+
+    #[test]
+    fn estimated_responses_usage_counts_request_and_output() {
+        let request = ModelRequest {
+            prompt: PromptSpec {
+                instructions: "system instructions".into(),
+                tools: Vec::new(),
+            },
+            model: ModelSpec::new("deepseek-flash"),
+            history: vec![ProjectedMessage {
+                message_id: "user-1".into(),
+                role: Role::User,
+                content: ProjectedContent::Parts(vec![ContentPart::Text {
+                    text: "hello from history".into(),
+                }]),
+            }],
+        };
+        let usage = estimated_responses_usage(
+            &request,
+            "streamed answer",
+            "",
+            &[],
+            &std::collections::BTreeMap::new(),
+        );
+        assert!(usage.input_tokens.unwrap_or(0) > 0);
+        assert!(usage.output_tokens.unwrap_or(0) > 0);
+    }
+
+    #[test]
     fn responses_usage_records_gateway_cache_write() {
         let usage = responses_usage(&json!({
             "input_tokens": 1000,
@@ -1638,6 +1807,46 @@ mod tests {
         assert!(model_id_requests_reasoning_summary("o1-preview"));
         assert!(!model_id_requests_reasoning_summary("foo1"));
         assert!(!model_id_requests_reasoning_summary("plain-chat"));
+    }
+
+    #[test]
+    fn gemini_cache_read_is_kept_when_the_openai_cached_field_is_zero() {
+        let usage = responses_usage(&json!({
+            "input_tokens": 10547,
+            "output_tokens": 460,
+            "total_tokens": 251007,
+            "cache_read_input_tokens": 240000,
+            "input_tokens_details": { "cached_tokens": 0 }
+        }));
+        assert_eq!(usage.input_tokens, Some(10547));
+        assert_eq!(usage.cache_read_tokens, Some(240000));
+        assert_eq!(usage.context_input_tokens, Some(250547));
+    }
+
+    #[test]
+    fn openai_cached_tokens_stay_inside_the_reported_input() {
+        let usage = responses_usage(&json!({
+            "input_tokens": 250547,
+            "output_tokens": 460,
+            "total_tokens": 251007,
+            "input_tokens_details": { "cached_tokens": 240000 }
+        }));
+        assert_eq!(usage.cache_read_tokens, Some(240000));
+        assert_eq!(usage.context_input_tokens, Some(250547));
+    }
+
+    #[test]
+    fn a_zero_input_count_does_not_hide_prompt_tokens() {
+        let usage = responses_usage(&json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "prompt_tokens": 173951,
+            "completion_tokens": 80,
+            "total_tokens": 174031
+        }));
+        assert_eq!(usage.input_tokens, Some(173951));
+        assert_eq!(usage.output_tokens, Some(80));
+        assert_eq!(usage.context_input_tokens, Some(173951));
     }
 
     #[test]
