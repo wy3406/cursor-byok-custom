@@ -39,13 +39,16 @@ pub(super) fn input_budget(prepared: &PreparedRun) -> Option<u64> {
 /// Providers report this as a plain 400 with prose, so there is nothing
 /// structured to match on. Anthropic says "prompt is too long"; OpenAI-style
 /// gateways use `context_length_exceeded` or "maximum context length".
-pub(super) fn is_context_overflow(message: &str) -> bool {
+pub(crate) fn is_context_overflow(message: &str) -> bool {
     let lowered = message.to_ascii_lowercase();
     lowered.contains("prompt is too long")
         || lowered.contains("context window exceeded")
         || lowered.contains("model_context_window_exceeded")
         || lowered.contains("context_length_exceeded")
         || (lowered.contains("maximum context length") && lowered.contains("token"))
+        || (lowered.contains("model context limit") && lowered.contains("token"))
+        || lowered.contains("input is too long")
+        || lowered.contains("input token count exceeds")
 }
 
 /// Builds the history for a compaction call.
@@ -303,6 +306,9 @@ mod tests {
         assert!(is_context_overflow("context_length_exceeded"));
         assert!(is_context_overflow(
             "This model's maximum context length is 128000 tokens"
+        ));
+        assert!(is_context_overflow(
+            "provider error: OpenAI Responses 400: Input tokens (1053745) exceed the model context limit 1048576"
         ));
 
         // Unrelated failures must not trigger a compaction, which would

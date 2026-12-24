@@ -27,12 +27,12 @@ use crate::{
             proto::inference::v1::{
                 inference_content_part, inference_core_message, inference_stream_response,
                 run_inference_client_message, run_inference_server_message, InferenceAgentTool,
-                InferenceContentPart, InferenceCoreMessage, InferenceInvocationIdInfo,
-                InferenceModelParameterValue, InferenceStreamRequest, InferenceStreamResponse,
-                InferenceTextStreamPart, InferenceThinkingStreamPart, InferenceToolCall,
-                InferenceToolCallStreamPart, InferenceToolResultContent,
-                RunInferenceAgentModeConfig, RunInferenceCompressedRequest, RunInferenceHeartbeat,
-                RunInferenceInvocationEnd, RunInferenceInvocationError,
+                InferenceContentPart, InferenceCoreMessage, InferenceExtendedUsageInfo,
+                InferenceInvocationIdInfo, InferenceModelParameterValue, InferenceStreamRequest,
+                InferenceStreamResponse, InferenceTextStreamPart, InferenceThinkingStreamPart,
+                InferenceToolCall, InferenceToolCallStreamPart, InferenceToolResultContent,
+                InferenceUsageInfo, RunInferenceAgentModeConfig, RunInferenceCompressedRequest,
+                RunInferenceHeartbeat, RunInferenceInvocationEnd, RunInferenceInvocationError,
                 RunInferenceInvocationResponse, RunInferenceInvokeModel,
                 RunInferencePromptModelMetadata, RunInferenceRoutingMessage, RunInferenceRunReady,
                 RunInferenceRunRequest, RunInferenceServerMessage, RunInferenceSubagentModelConfig,
@@ -44,7 +44,7 @@ use crate::{
     model::{
         ContentPart, ModelConfig, ModelInvocation, ModelLatency, ModelRequest, ModelSpec,
         ModelType, ProjectedContent, ProjectedMessage, PromptSpec, Role, ToolCallContent,
-        ToolDefinition, ToolResultContent,
+        ToolDefinition, ToolResultContent, Usage,
     },
     plugin::PluginModelDescriptor,
     provider::ModelEvent,
@@ -1497,6 +1497,16 @@ async fn start_invocation(
             "inference invocation has no model id".into(),
         ));
     }
+    if projected.model.context_window_tokens.is_none() {
+        if let Some(stored) = registry
+            .store()
+            .model_for_requested_id(&projected.model.model_id)
+            .await?
+        {
+            projected.model.context_window_tokens = stored.context_window_tokens;
+        }
+    }
+    let max_context_tokens = projected.model.context_window_tokens;
     let provider = registry.conversations().dependencies().provider.clone();
     let handle = handle.clone();
     let call_id = if invocation_id.is_empty() {
@@ -1517,8 +1527,15 @@ async fn start_invocation(
             provider_call_index: 0,
             request: projected,
         };
-        if let Err(error) =
-            stream_invocation(&handle, &invocation_id, provider, invocation, cancel).await
+        if let Err(error) = stream_invocation(
+            &handle,
+            &invocation_id,
+            provider,
+            invocation,
+            cancel,
+            max_context_tokens,
+        )
+        .await
         {
             if report_invocation_failure(&error) {
                 tracing::warn!(
@@ -1526,7 +1543,11 @@ async fn start_invocation(
                     %error,
                     "inference invocation failed"
                 );
-                let _ = emit_end(&handle, &invocation_id, Some(error.to_string()));
+                let _ = emit_end(
+                    &handle,
+                    &invocation_id,
+                    Some(cursor_visible_invocation_error(&error.to_string())),
+                );
             }
         }
     });
@@ -1539,7 +1560,9 @@ async fn stream_invocation(
     provider: std::sync::Arc<dyn crate::provider::Provider>,
     invocation: ModelInvocation,
     cancel: CancellationToken,
+    max_context_tokens: Option<u64>,
 ) -> Result<()> {
+    let max_context_tokens = max_context_tokens.or(invocation.request.model.context_window_tokens);
     let mut stream = provider.stream(invocation, cancel.clone());
     let mut saw_text = false;
     let mut saw_tool = false;
@@ -1596,6 +1619,11 @@ async fn stream_invocation(
                             return Ok(());
                         }
                         saw_tool = true;
+                    }
+                    ModelEvent::Usage(usage) => {
+                        if !emit_usage(handle, invocation_id, &usage, max_context_tokens)? {
+                            return Ok(());
+                        }
                     }
                     ModelEvent::Done(_) => break,
                     _ => {}
@@ -1892,6 +1920,79 @@ fn emit_text(
                         InferenceTextStreamPart {
                             text: text.to_owned(),
                             is_final,
+                        },
+                    )),
+                }),
+            },
+        )),
+    )
+}
+
+fn saturating_i32(value: u64) -> i32 {
+    i32::try_from(value.min(i32::MAX as u64)).unwrap_or(i32::MAX)
+}
+
+fn cursor_visible_invocation_error(message: &str) -> String {
+    if crate::run::is_context_overflow(message)
+        && !message
+            .to_ascii_lowercase()
+            .contains("context_length_exceeded")
+    {
+        format!("context_length_exceeded: {message}")
+    } else {
+        message.to_owned()
+    }
+}
+
+fn emit_usage(
+    handle: &TransportHandle,
+    invocation_id: &str,
+    usage: &Usage,
+    max_context_tokens: Option<u64>,
+) -> Result<bool> {
+    let input_tokens = usage
+        .context_input_tokens
+        .or(usage.input_tokens)
+        .unwrap_or(0);
+    let output_tokens = usage.output_tokens.unwrap_or(0);
+    let total_tokens = usage
+        .total_tokens
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    if !emit(
+        handle,
+        &server(run_inference_server_message::Message::InvocationResponse(
+            RunInferenceInvocationResponse {
+                invocation_id: invocation_id.to_owned(),
+                response: Some(InferenceStreamResponse {
+                    response: Some(inference_stream_response::Response::Usage(
+                        InferenceUsageInfo {
+                            prompt_tokens: saturating_i32(input_tokens),
+                            completion_tokens: saturating_i32(output_tokens),
+                            total_tokens: Some(saturating_i32(total_tokens)),
+                        },
+                    )),
+                }),
+            },
+        )),
+    )? {
+        return Ok(false);
+    }
+    emit(
+        handle,
+        &server(run_inference_server_message::Message::InvocationResponse(
+            RunInferenceInvocationResponse {
+                invocation_id: invocation_id.to_owned(),
+                response: Some(InferenceStreamResponse {
+                    response: Some(inference_stream_response::Response::ExtendedUsage(
+                        InferenceExtendedUsageInfo {
+                            input_tokens: saturating_i32(input_tokens),
+                            output_tokens: saturating_i32(output_tokens),
+                            cache_read_tokens: saturating_i32(usage.cache_read_tokens.unwrap_or(0)),
+                            cache_write_tokens: saturating_i32(
+                                usage.cache_write_tokens.unwrap_or(0),
+                            ),
+                            max_tokens: max_context_tokens.map(saturating_i32).unwrap_or(0),
+                            reasoning_tokens: usage.reasoning_tokens.map(saturating_i32),
                         },
                     )),
                 }),
@@ -2502,5 +2603,26 @@ mod tests {
         assert!(super::report_invocation_failure(&crate::Error::Provider(
             "inference provider returned no text".into()
         )));
+    }
+
+    #[test]
+    fn cursor_visible_invocation_error_prefixes_deepseek_overflow() {
+        let message = "provider error: OpenAI Responses 400: Input tokens (1053745) exceed the model context limit 1048576";
+        assert_eq!(
+            super::cursor_visible_invocation_error(message),
+            format!("context_length_exceeded: {message}")
+        );
+    }
+
+    #[test]
+    fn cursor_visible_invocation_error_keeps_tagged_overflow() {
+        let message = "context_length_exceeded: prompt is too long";
+        assert_eq!(super::cursor_visible_invocation_error(message), message);
+    }
+
+    #[test]
+    fn cursor_visible_invocation_error_leaves_unrelated_401() {
+        let message = "401 Unauthorized: invalid api key";
+        assert_eq!(super::cursor_visible_invocation_error(message), message);
     }
 }

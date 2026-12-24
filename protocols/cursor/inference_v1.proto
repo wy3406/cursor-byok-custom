@@ -252,10 +252,27 @@ message InferenceInvocationIdInfo {
   string invocation_id = 1;
 }
 
+message InferenceUsageInfo {
+  int32 prompt_tokens = 1;
+  int32 completion_tokens = 2;
+  optional int32 total_tokens = 3;
+}
+
+message InferenceExtendedUsageInfo {
+  int32 input_tokens = 1;
+  int32 output_tokens = 2;
+  int32 cache_read_tokens = 3;
+  int32 cache_write_tokens = 4;
+  int32 max_tokens = 5;
+  optional int32 reasoning_tokens = 6;
+}
+
 message InferenceStreamResponse {
   oneof response {
     InferenceTextStreamPart text_part = 1;
     InferenceToolCallStreamPart tool_call_part = 2;
+    InferenceUsageInfo usage = 3;
+    InferenceExtendedUsageInfo extended_usage = 5;
     InferenceInvocationIdInfo invocation_id = 7;
     InferenceThinkingStreamPart thinking_part = 9;
   }

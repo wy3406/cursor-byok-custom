@@ -232,6 +232,11 @@ const DEFAULT_CONTEXT: &str = "200k";
 fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> {
     let mut contexts = CONTEXTS
         .into_iter()
+        .filter(|(value, _)| {
+            context_window_tokens.is_none_or(|window| {
+                parse_token_count(value).is_some_and(|tokens| tokens <= window)
+            })
+        })
         .map(|(value, display_name)| (value.to_owned(), display_name.to_owned()))
         .collect::<Vec<_>>();
     if let Some(tokens) = context_window_tokens {
@@ -244,6 +249,18 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
         }
     }
     contexts
+}
+
+fn default_context(contexts: &[(String, String)], window: Option<u64>) -> String {
+    match window {
+        Some(window) => contexts
+            .iter()
+            .find(|(value, _)| parse_token_count(value) == Some(window))
+            .or_else(|| contexts.last())
+            .map(|(value, _)| value.clone())
+            .unwrap_or_else(|| DEFAULT_CONTEXT.to_owned()),
+        None => DEFAULT_CONTEXT.to_owned(),
+    }
 }
 
 pub async fn available_models(
@@ -452,6 +469,7 @@ fn unary_payload(body: &Bytes) -> Result<(bool, &[u8])> {
 
 fn available_model(model: &ModelConfig) -> AvailableModel {
     let contexts = context_options(model.context_window_tokens);
+    let default_context = default_context(&contexts, model.context_window_tokens);
     let tooltip = model_tooltip(model);
     let variants = model_variants(
         &model.model_hash,
@@ -459,6 +477,7 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
         &tooltip,
         &contexts,
         true,
+        &default_context,
     );
     let legacy_slugs = variants
         .iter()
@@ -585,6 +604,7 @@ fn model_variants(
     tooltip: &TooltipData,
     contexts: &[(String, String)],
     thinking: bool,
+    default_context: &str,
 ) -> Vec<ModelVariant> {
     // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast。
     let efforts: &[Option<(&str, &str)>] = if thinking {
@@ -599,7 +619,7 @@ fn model_variants(
         &[None]
     };
     let mut variants = Vec::with_capacity(contexts.len() * efforts.len() * 2);
-    for (context, context_name) in contexts {
+    for context in contexts {
         for effort in efforts {
             for fast in [false, true] {
                 variants.push(model_variant(
@@ -607,9 +627,9 @@ fn model_variants(
                     display_name,
                     tooltip,
                     context,
-                    context_name,
                     *effort,
                     fast,
+                    context.0 == default_context,
                 ));
             }
         }
@@ -621,13 +641,14 @@ fn model_variant(
     name: &str,
     display_name: &str,
     tooltip: &TooltipData,
-    context: &str,
-    context_name: &str,
+    context: &(String, String),
     effort: Option<(&str, &str)>,
     fast: bool,
+    is_default_context: bool,
 ) -> ModelVariant {
+    let (context, context_name) = (context.0.as_str(), context.1.as_str());
     let mut suffix = Vec::with_capacity(3);
-    if context != DEFAULT_CONTEXT {
+    if !is_default_context {
         suffix.push(context_name);
     }
     if let Some((_, effort_name)) = effort {
@@ -645,7 +666,7 @@ fn model_variant(
         )
     };
     let is_default =
-        context == DEFAULT_CONTEXT && !fast && effort.is_none_or(|(effort, _)| effort == "high");
+        is_default_context && !fast && effort.is_none_or(|(effort, _)| effort == "high");
     let mut parameter_values = vec![ModelParameterValue {
         id: "context".into(),
         value: context.into(),
@@ -696,7 +717,15 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
     };
     // Effort 与上下文档位由宿主统一提供,与内置模型一致;插件不再声明这两项。
     let contexts = context_options(None);
-    let variants = model_variants(&model.id, &model.display_name, &tooltip, &contexts, true);
+    let default_context = default_context(&contexts, None);
+    let variants = model_variants(
+        &model.id,
+        &model.display_name,
+        &tooltip,
+        &contexts,
+        true,
+        &default_context,
+    );
     let legacy_slugs = variants
         .iter()
         .filter_map(|variant| variant.legacy_slug.clone())
@@ -859,5 +888,47 @@ mod tests {
             nudge.models_with_no_default_switch,
             vec!["local-model-hash"]
         );
+    }
+
+    fn context_values(window: Option<u64>) -> (Vec<String>, String) {
+        let contexts = context_options(window);
+        let default = default_context(&contexts, window);
+        (
+            contexts
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect::<Vec<_>>(),
+            default,
+        )
+    }
+
+    #[test]
+    fn unset_window_keeps_the_five_catalog_options() {
+        let (values, default) = context_values(None);
+        assert_eq!(values, ["200k", "356k", "500k", "800k", "1m"]);
+        assert_eq!(default, "200k");
+    }
+
+    #[test]
+    fn saved_500k_window_hides_larger_catalog_options() {
+        let (values, default) = context_values(Some(500_000));
+        assert_eq!(values, ["200k", "356k", "500k"]);
+        assert_eq!(default, "500k");
+        assert!(!values.iter().any(|value| value == "800k" || value == "1m"));
+    }
+
+    #[test]
+    fn saved_1048576_window_appends_the_custom_value() {
+        let (values, default) = context_values(Some(1_048_576));
+        assert!(values.iter().any(|value| value == "1m"));
+        assert_eq!(values.last().map(String::as_str), Some("1048576"));
+        assert_eq!(default, "1048576");
+    }
+
+    #[test]
+    fn saved_100000_window_keeps_only_the_custom_option() {
+        let (values, default) = context_values(Some(100_000));
+        assert_eq!(values, ["100000"]);
+        assert_eq!(default, "100000");
     }
 }

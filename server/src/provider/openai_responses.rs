@@ -1402,16 +1402,16 @@ fn estimated_responses_usage(
     let mut output_tokens = crate::model::estimate_text_tokens(text);
     if reasoning.trim().is_empty() {
         for item in reasoning_items {
-            output_tokens = output_tokens.saturating_add(
-                crate::model::estimate_text_tokens(&reasoning_visible_text(item)),
-            );
+            output_tokens = output_tokens.saturating_add(crate::model::estimate_text_tokens(
+                &reasoning_visible_text(item),
+            ));
         }
     } else {
         output_tokens = output_tokens.saturating_add(crate::model::estimate_text_tokens(reasoning));
     }
     for tool in tools.values() {
-        output_tokens = output_tokens
-            .saturating_add(crate::model::estimate_text_tokens(&tool.arguments));
+        output_tokens =
+            output_tokens.saturating_add(crate::model::estimate_text_tokens(&tool.arguments));
     }
     Usage {
         input_tokens: Some(input_tokens),
